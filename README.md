@@ -177,6 +177,27 @@ let auth_wire: Vec<u8> = ntlm_wire.build_authenticate_ntlmv2_with_mic(
 | Server-Side Constant-Time Verifier | Beyond upstream | Zero-alloc `verify_ntlmv2_authenticate[_with_nt_hash|_with_mic]` using `ct_eq_16` |
 | Freestanding `wasm32-unknown-unknown` (`0` host imports) | Beyond upstream | Compiles cleanly with `0` host imports (`ntlmclient 0.2.0` pulls `rand 0.8` / `getrandom 0.2` and `chrono 0.4` clock features) |
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `ntlmclient` 0.2.0 + `hmac` 0.12 + `md-5` 0.10 using identical fixtures, identical FNV-1a 64-bit output checksums (`3670963151724129890`), ABBA interleaving, and `5×` liveness gates. Full harness and all 172 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 172-ntlm-wire Benchmark Workload (Microsoft MS-NLMP — NTLMv2 Wire Protocol + Crypto)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.716 ms/call | 1.106 ms/call | **Blood 1.55× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1828 KiB | 2116 KiB | -14% |
+| **Native ELF binary** (stripped release) | 169.8 KiB | 339.3 KiB | -50% |
+| **Release build time** (cold) | 1.7s | 7.0s | 4.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.767 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 30.8 KiB / **11.1 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 17.2 KiB / **8.1 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0` (0.74s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.55× faster natively** (`0.716 ms` vs `1.106 ms`) and Blood runs **100% freestanding in WASM32** (`0.767 ms`, `8.1 KiB` `Oz` gz, `0` host imports), whereas `ntlmclient` 0.2.0 + `hmac` 0.12 + `md-5` 0.10 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -50% native ELF, and -14% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the MIT License (`LICENSE`). See `NOTICE.md` for upstream attributions and
