@@ -1,0 +1,1084 @@
+/// Zero-allocation MS-NLMP (NTLM v1/v2) wire message parsers and views:
+/// - `NegotiateFlags` (all 32 MS-NLMP §2.2.2.5 bit flags)
+/// - `Version` (8-byte OS/NTLM revision structure, MS-NLMP §2.2.2.10)
+/// - `FieldRef` (8-byte security buffer descriptor with overflow/OOB checks)
+/// - `AvId`, `AvPairView`, `SingleHostView`, and `@derive(Copy)` `TargetInfoIter`
+/// - `NegotiateView` (Type 1, MS-NLMP §2.2.1.1)
+/// - `ChallengeView` (Type 2, MS-NLMP §2.2.1.2)
+/// - `NtlmV2ResponseView` (MS-NLMP §2.2.2.7) and `AuthenticateView` (Type 3, MS-NLMP §2.2.1.3)
+/// - `NtlmMessageView` and `parse_message` / `peek_message_type`.
+///
+/// 100% pure Blood (`caps: []`, `0 unsafe`, zero heap allocations).
+namespace ntlm_wire
+
+/// Fixed 8-byte signature at the start of every MS-NLMP wire message (`"NTLMSSP\0"`).
+pub const NTLMSSP_SIGNATURE: [u8; 8] = [
+    0x4Eu8, 0x54u8, 0x4Cu8, 0x4Du8, 0x53u8, 0x53u8, 0x50u8, 0x00u8,
+]
+
+/// MS-NLMP Type 1 (`NEGOTIATE_MESSAGE`).
+pub const MSG_TYPE_NEGOTIATE: u32 = 1u32
+
+/// MS-NLMP Type 2 (`CHALLENGE_MESSAGE`).
+pub const MSG_TYPE_CHALLENGE: u32 = 2u32
+
+/// MS-NLMP Type 3 (`AUTHENTICATE_MESSAGE`).
+pub const MSG_TYPE_AUTHENTICATE: u32 = 3u32
+
+/// Standard NTLM revision byte (`NTLMSSP_REVISION_W2K3`, `0x0F`).
+pub const NTLMSSP_REVISION_W2K3: u8 = 0x0Fu8
+
+// ---------------------------------------------------------------------------
+// All 32 MS-NLMP §2.2.2.5 NegotiateFlags Bit Constants
+// ---------------------------------------------------------------------------
+
+/// `NTLMSSP_NEGOTIATE_UNICODE` (bit A / 0).
+pub const FLAG_NEGOTIATE_UNICODE: u32 = 0x0000_0001u32
+/// `NTLM_NEGOTIATE_OEM` (bit B / 1).
+pub const FLAG_NEGOTIATE_OEM: u32 = 0x0000_0002u32
+/// `NTLMSSP_REQUEST_TARGET` (bit C / 2).
+pub const FLAG_REQUEST_TARGET: u32 = 0x0000_0004u32
+/// Reserved `r10` (bit 3).
+pub const FLAG_RESERVED_R10: u32 = 0x0000_0008u32
+/// `NTLMSSP_NEGOTIATE_SIGN` (bit D / 4).
+pub const FLAG_NEGOTIATE_SIGN: u32 = 0x0000_0010u32
+/// `NTLMSSP_NEGOTIATE_SEAL` (bit E / 5).
+pub const FLAG_NEGOTIATE_SEAL: u32 = 0x0000_0020u32
+/// `NTLMSSP_NEGOTIATE_DATAGRAM` (bit F / 6).
+pub const FLAG_NEGOTIATE_DATAGRAM: u32 = 0x0000_0040u32
+/// `NTLMSSP_NEGOTIATE_LM_KEY` (bit G / 7).
+pub const FLAG_NEGOTIATE_LM_KEY: u32 = 0x0000_0080u32
+/// Reserved `r9` / NetWare (bit 8).
+pub const FLAG_RESERVED_R9: u32 = 0x0000_0100u32
+/// `NTLMSSP_NEGOTIATE_NTLM` (bit H / 9).
+pub const FLAG_NEGOTIATE_NTLM: u32 = 0x0000_0200u32
+/// Reserved `r8` (bit 10).
+pub const FLAG_RESERVED_R8: u32 = 0x0000_0400u32
+/// Anonymous connection (`J`, bit 11).
+pub const FLAG_ANONYMOUS: u32 = 0x0000_0800u32
+/// `NTLMSSP_NEGOTIATE_OEM_DOMAIN_SUPPLIED` (bit K / 12).
+pub const FLAG_NEGOTIATE_OEM_DOMAIN_SUPPLIED: u32 = 0x0000_1000u32
+/// `NTLMSSP_NEGOTIATE_OEM_WORKSTATION_SUPPLIED` (bit L / 13).
+pub const FLAG_NEGOTIATE_OEM_WORKSTATION_SUPPLIED: u32 = 0x0000_2000u32
+/// Reserved `r7` / Local Call (bit 14).
+pub const FLAG_RESERVED_R7: u32 = 0x0000_4000u32
+/// `NTLMSSP_NEGOTIATE_ALWAYS_SIGN` (bit M / 15).
+pub const FLAG_NEGOTIATE_ALWAYS_SIGN: u32 = 0x0000_8000u32
+/// `NTLMSSP_TARGET_TYPE_DOMAIN` (bit N / 16).
+pub const FLAG_TARGET_TYPE_DOMAIN: u32 = 0x0001_0000u32
+/// `NTLMSSP_TARGET_TYPE_SERVER` (bit O / 17).
+pub const FLAG_TARGET_TYPE_SERVER: u32 = 0x0002_0000u32
+/// Reserved `r6` / Target Type Share (bit 18).
+pub const FLAG_RESERVED_R6: u32 = 0x0004_0000u32
+/// `NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY` / NTLM2 (bit P / 19).
+pub const FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY: u32 = 0x0008_0000u32
+/// `NTLMSSP_NEGOTIATE_IDENTIFY` (bit Q / 20).
+pub const FLAG_NEGOTIATE_IDENTIFY: u32 = 0x0010_0000u32
+/// Reserved `r5` / Request Accept Response (bit 21).
+pub const FLAG_RESERVED_R5: u32 = 0x0020_0000u32
+/// `NTLMSSP_REQUEST_NON_NT_SESSION_KEY` (bit R / 22).
+pub const FLAG_REQUEST_NON_NT_SESSION_KEY: u32 = 0x0040_0000u32
+/// `NTLMSSP_NEGOTIATE_TARGET_INFO` (bit S / 23).
+pub const FLAG_NEGOTIATE_TARGET_INFO: u32 = 0x0080_0000u32
+/// Reserved `r4` (bit 24).
+pub const FLAG_RESERVED_R4: u32 = 0x0100_0000u32
+/// `NTLMSSP_NEGOTIATE_VERSION` (bit T / 25).
+pub const FLAG_NEGOTIATE_VERSION: u32 = 0x0200_0000u32
+/// Reserved `r3` (bit 26).
+pub const FLAG_RESERVED_R3: u32 = 0x0400_0000u32
+/// Reserved `r2` (bit 27).
+pub const FLAG_RESERVED_R2: u32 = 0x0800_0000u32
+/// Reserved `r1` (bit 28).
+pub const FLAG_RESERVED_R1: u32 = 0x1000_0000u32
+/// `NTLMSSP_NEGOTIATE_128` (bit U / 29).
+pub const FLAG_NEGOTIATE_128: u32 = 0x2000_0000u32
+/// `NTLMSSP_NEGOTIATE_KEY_EXCH` (bit V / 30).
+pub const FLAG_NEGOTIATE_KEY_EXCH: u32 = 0x4000_0000u32
+/// `NTLMSSP_NEGOTIATE_56` (bit W / 31).
+pub const FLAG_NEGOTIATE_56: u32 = 0x8000_0000u32
+
+// ---------------------------------------------------------------------------
+// MS-NLMP §2.2.2.1 AV_PAIR Identifiers & MsvAvFlags Bits
+// ---------------------------------------------------------------------------
+
+pub const AV_ID_EOL: u16 = 0u16
+pub const AV_ID_NB_COMPUTER_NAME: u16 = 1u16
+pub const AV_ID_NB_DOMAIN_NAME: u16 = 2u16
+pub const AV_ID_DNS_COMPUTER_NAME: u16 = 3u16
+pub const AV_ID_DNS_DOMAIN_NAME: u16 = 4u16
+pub const AV_ID_DNS_TREE_NAME: u16 = 5u16
+pub const AV_ID_FLAGS: u16 = 6u16
+pub const AV_ID_TIMESTAMP: u16 = 7u16
+pub const AV_ID_SINGLE_HOST: u16 = 8u16
+pub const AV_ID_TARGET_NAME: u16 = 9u16
+pub const AV_ID_CHANNEL_BINDINGS: u16 = 10u16
+
+/// `MsvAvFlags` bit 0x00000001: account authentication is constrained.
+pub const AV_FLAG_CONSTRAINED: u32 = 0x0000_0001u32
+/// `MsvAvFlags` bit 0x00000002: client is providing a 16-byte MIC in `AUTHENTICATE_MESSAGE`.
+pub const AV_FLAG_MIC_PRESENT: u32 = 0x0000_0002u32
+/// `MsvAvFlags` bit 0x00000004: client provided `TargetName` from an untrusted source.
+pub const AV_FLAG_UNTRUSTED_SPN: u32 = 0x0000_0004u32
+
+// ---------------------------------------------------------------------------
+// MessageType, NegotiateFlags, Version, FieldRef
+// ---------------------------------------------------------------------------
+
+/// MS-NLMP wire message discriminator (bytes `8..12` LE).
+@derive(Copy, Eq, Hash, Show)
+pub enum MessageType {
+    Negotiate
+    Challenge
+    Authenticate
+    Unknown(u32)
+}
+
+/// Convert raw `u32` wire message type to `MessageType`.
+@inline(always)
+pub fn MessageType.from_u32(raw: u32) -> MessageType {
+    match raw {
+        1u32 => .Negotiate,
+        2u32 => .Challenge,
+        3u32 => .Authenticate,
+        _ => .Unknown(raw),
+    }
+}
+
+/// Convert `MessageType` back to raw `u32`.
+@inline(always)
+pub fn MessageType.to_u32(t: MessageType) -> u32 {
+    match t {
+        .Negotiate => 1u32,
+        .Challenge => 2u32,
+        .Authenticate => 3u32,
+        .Unknown(v) => v,
+    }
+}
+
+/// MS-NLMP §2.2.2.5 32-bit negotiate flags bitmask.
+@derive(Copy, Eq, Hash, Show)
+pub struct NegotiateFlags {
+    pub raw: u32
+}
+
+/// Construct `NegotiateFlags` from raw `u32`.
+@inline(always)
+pub fn NegotiateFlags.new(raw: u32) -> NegotiateFlags {
+    NegotiateFlags { raw }
+}
+
+/// Empty flags (`0`).
+@inline(always)
+pub fn NegotiateFlags.empty() -> NegotiateFlags {
+    NegotiateFlags { raw: 0u32 }
+}
+
+/// Return true if all bits in `mask` are set.
+@inline(always)
+pub fn NegotiateFlags.has(f: NegotiateFlags, mask: u32) -> bool {
+    (f.raw & mask) == mask
+}
+
+/// Return flags with `mask` bits set.
+@inline(always)
+pub fn NegotiateFlags.with(f: NegotiateFlags, mask: u32) -> NegotiateFlags {
+    NegotiateFlags { raw: f.raw | mask }
+}
+
+/// Return flags with `mask` bits cleared.
+@inline(always)
+pub fn NegotiateFlags.without(f: NegotiateFlags, mask: u32) -> NegotiateFlags {
+    NegotiateFlags { raw: f.raw & (~mask) }
+}
+
+@inline(always)
+pub fn NegotiateFlags.is_unicode(f: NegotiateFlags) -> bool {
+    (f.raw & FLAG_NEGOTIATE_UNICODE) != 0u32
+}
+
+@inline(always)
+pub fn NegotiateFlags.is_oem(f: NegotiateFlags) -> bool {
+    (f.raw & FLAG_NEGOTIATE_OEM) != 0u32
+}
+
+@inline(always)
+pub fn NegotiateFlags.has_version(f: NegotiateFlags) -> bool {
+    (f.raw & FLAG_NEGOTIATE_VERSION) != 0u32
+}
+
+@inline(always)
+pub fn NegotiateFlags.has_target_info(f: NegotiateFlags) -> bool {
+    (f.raw & FLAG_NEGOTIATE_TARGET_INFO) != 0u32
+}
+
+@inline(always)
+pub fn NegotiateFlags.has_extended_session_security(f: NegotiateFlags) -> bool {
+    (f.raw & FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY) != 0u32
+}
+
+@inline(always)
+pub fn NegotiateFlags.has_key_exch(f: NegotiateFlags) -> bool {
+    (f.raw & FLAG_NEGOTIATE_KEY_EXCH) != 0u32
+}
+
+/// MS-NLMP §2.2.2.10 8-byte `VERSION` structure (`ProductMajor`, `ProductMinor`,
+/// `ProductBuild` LE, 3 reserved bytes, `NTLMRevisionCurrent`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Version {
+    pub major: u8
+    pub minor: u8
+    pub build: u16
+    pub reserved: [u8; 3]
+    pub ntlm_revision: u8
+}
+
+/// Construct a `Version` with zeroed reserved bytes.
+@inline(always)
+pub fn Version.new(major: u8, minor: u8, build: u16, ntlm_revision: u8) -> Version {
+    Version {
+        major,
+        minor,
+        build,
+        reserved: [0u8, 0u8, 0u8],
+        ntlm_revision,
+    }
+}
+
+/// All-zero 8-byte `Version` (matches `ntlmclient::OsVersion::default()`).
+@inline(always)
+pub fn Version.zero() -> Version {
+    Version {
+        major: 0u8,
+        minor: 0u8,
+        build: 0u16,
+        reserved: [0u8, 0u8, 0u8],
+        ntlm_revision: 0u8,
+    }
+}
+
+/// Common Windows 10 / NTLM rev 15 version (`10.0.19041`, revision `0x0F`).
+@inline(always)
+pub fn Version.default_v15() -> Version {
+    Version.new(10u8, 0u8, 19041u16, NTLMSSP_REVISION_W2K3)
+}
+
+/// Parse an 8-byte `Version` at `buf[at..at + 8]`.
+@inline
+pub fn Version.parse(buf: [u8], at: u64) -> Version fails { NtlmError } {
+    if at > buf.len() || buf.len() - at < 8u64 {
+        fail .Truncated { needed: at + 8u64, available: buf.len() }
+    }
+    Version {
+        major: buf[at],
+        minor: buf[at + 1u64],
+        build: std.bytes.load_u16_le(buf, at + 2u64),
+        reserved: [buf[at + 4u64], buf[at + 5u64], buf[at + 6u64]],
+        ntlm_revision: buf[at + 7u64],
+    }
+}
+
+/// Serialize `Version` into `out[at..at + 8]`.
+@inline
+pub fn Version.write_into(v: Version, mut out: [u8], at: u64) -> () fails { NtlmError } {
+    if at > out.len() || out.len() - at < 8u64 {
+        fail .BufferTooSmall { needed: at + 8u64, available: out.len() }
+    }
+    out[at] = v.major
+    out[at + 1u64] = v.minor
+    std.bytes.store_u16_le_slice(mut out, at + 2u64, v.build)
+    out[at + 4u64] = v.reserved[0u64]
+    out[at + 5u64] = v.reserved[1u64]
+    out[at + 6u64] = v.reserved[2u64]
+    out[at + 7u64] = v.ntlm_revision
+}
+
+/// MS-NLMP 8-byte security buffer field descriptor (`Len: u16`, `MaxLen: u16`, `Offset: u32`).
+@derive(Copy, Eq, Hash, Show)
+pub struct FieldRef {
+    pub len: u16
+    pub max_len: u16
+    pub offset: u32
+}
+
+/// Construct a `FieldRef` with `max_len == len`.
+@inline(always)
+pub fn FieldRef.new(len: u16, offset: u32) -> FieldRef {
+    FieldRef { len, max_len: len, offset }
+}
+
+/// Parse an 8-byte `FieldRef` at `buf[at..at + 8]`.
+@inline
+pub fn FieldRef.parse(buf: [u8], at: u64) -> FieldRef fails { NtlmError } {
+    if at > buf.len() || buf.len() - at < 8u64 {
+        fail .Truncated { needed: at + 8u64, available: buf.len() }
+    }
+    FieldRef {
+        len: std.bytes.load_u16_le(buf, at),
+        max_len: std.bytes.load_u16_le(buf, at + 2u64),
+        offset: std.bytes.load_u32_le(buf, at + 4u64),
+    }
+}
+
+/// Serialize `FieldRef` into `out[at..at + 8]`.
+@inline
+pub fn FieldRef.write_into(f: FieldRef, mut out: [u8], at: u64) -> () fails { NtlmError } {
+    if at > out.len() || out.len() - at < 8u64 {
+        fail .BufferTooSmall { needed: at + 8u64, available: out.len() }
+    }
+    std.bytes.store_u16_le_slice(mut out, at, f.len)
+    std.bytes.store_u16_le_slice(mut out, at + 2u64, f.max_len)
+    std.bytes.store_u32_le_slice(mut out, at + 4u64, f.offset)
+}
+
+/// Slice the referenced payload from `msg` with overflow-safe and anti-OOB validation.
+///
+/// When `f.len == 0`, returns an empty slice regardless of `f.offset` (per MS-NLMP, zero-length
+/// fields commonly carry `offset == 0`). When `f.len > 0`, requires `offset >= min_offset` and
+/// `offset + len <= msg.len()`.
+@inline
+pub fn FieldRef.slice(f: FieldRef, msg: [u8], min_offset: u64) -> [u8] fails { NtlmError } {
+    if f.len == 0u16 {
+        return msg[0u64..0u64]
+    }
+    let off: u64 = f.offset.to_u64()
+    let flen: u64 = f.len.to_u64()
+    let avail: u64 = msg.len()
+    if off < min_offset || off > avail || flen > avail - off {
+        fail .FieldOutOfBounds { offset: f.offset, length: f.len, available: avail }
+    }
+    msg[off..off + flen]
+}
+
+// ---------------------------------------------------------------------------
+// Header Signature & Message Type Peeking
+// ---------------------------------------------------------------------------
+
+/// Verify leading 8-byte `"NTLMSSP\0"` signature and return raw `MessageType` at offset `8..12`.
+@inline
+pub fn peek_message_type(buf: [u8]) -> MessageType fails { NtlmError } {
+    if buf.len() < 12u64 {
+        fail .Truncated { needed: 12u64, available: buf.len() }
+    }
+    if buf[0u64] != 0x4Eu8
+        || buf[1u64] != 0x54u8
+        || buf[2u64] != 0x4Cu8
+        || buf[3u64] != 0x4Du8
+        || buf[4u64] != 0x53u8
+        || buf[5u64] != 0x53u8
+        || buf[6u64] != 0x50u8
+        || buf[7u64] != 0x00u8
+    {
+        fail .InvalidSignature
+    }
+    MessageType.from_u32(std.bytes.load_u32_le(buf, 8u64))
+}
+
+/// Helper to decode an NTLM string field (UTF-16LE if `NEGOTIATE_UNICODE`, OEM/UTF-8 if
+/// `NEGOTIATE_OEM`) into `out` with zero heap allocations.
+pub fn decode_ntlm_string_into(
+    flags: NegotiateFlags,
+    wire: [u8],
+    mut out: [u8],
+) -> u64 fails { NtlmError } {
+    if flags.is_unicode() {
+        utf8_from_utf16le_into(wire, mut out)?
+    } else if flags.is_oem() {
+        validate_utf8(wire)?
+        let n: u64 = wire.len()
+        if out.len() < n {
+            fail .BufferTooSmall { needed: n, available: out.len() }
+        }
+        if n > 0u64 {
+            let _ = std.slice.copy_bytes(mut out[0u64..n], wire)
+        }
+        n
+    } else {
+        fail .NeitherUnicodeNorOem
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AV_PAIR & Zero-Alloc TargetInfoIter (MS-NLMP §2.2.2.1 & §2.2.2.2)
+// ---------------------------------------------------------------------------
+
+/// MS-NLMP §2.2.2.1 `AV_PAIR` attribute identifier (`AvId`).
+@derive(Copy, Eq, Hash, Show)
+pub enum AvId {
+    /// `MsvAvEOL` (`0x0000`) — list terminator (`AvLen` MUST be `0`).
+    MsvAvEOL
+    /// `MsvAvNbComputerName` (`0x0001`) — NetBIOS server computer name (UTF-16LE).
+    MsvAvNbComputerName
+    /// `MsvAvNbDomainName` (`0x0002`) — NetBIOS domain name (UTF-16LE).
+    MsvAvNbDomainName
+    /// `MsvAvDnsComputerName` (`0x0003`) — FQDN of the server (UTF-16LE).
+    MsvAvDnsComputerName
+    /// `MsvAvDnsDomainName` (`0x0004`) — DNS domain name (UTF-16LE).
+    MsvAvDnsDomainName
+    /// `MsvAvDnsTreeName` (`0x0005`) — DNS forest/tree name (UTF-16LE).
+    MsvAvDnsTreeName
+    /// `MsvAvFlags` (`0x0006`) — 32-bit LE flags (`AV_FLAG_*`).
+    MsvAvFlags
+    /// `MsvAvTimestamp` (`0x0007`) — 64-bit LE Windows FILETIME (100ns ticks since 1601-01-01).
+    MsvAvTimestamp
+    /// `MsvAvSingleHost` (`0x0008`) — 48-byte `Single_Host_Data` (MS-NLMP §2.2.2.2).
+    MsvAvSingleHost
+    /// `MsvAvTargetName` (`0x0009`) — SPN of the target server (UTF-16LE).
+    MsvAvTargetName
+    /// `MsvAvChannelBindings` (`0x000A`) — 16-byte MD5 hash of `gss_channel_bindings_struct`.
+    MsvAvChannelBindings
+    /// Unrecognized `AvId` value preserved verbatim.
+    Unknown(u16)
+}
+
+/// Convert raw `u16` `AvId` to `AvId`.
+@inline(always)
+pub fn AvId.from_u16(raw: u16) -> AvId {
+    match raw {
+        0u16 => .MsvAvEOL,
+        1u16 => .MsvAvNbComputerName,
+        2u16 => .MsvAvNbDomainName,
+        3u16 => .MsvAvDnsComputerName,
+        4u16 => .MsvAvDnsDomainName,
+        5u16 => .MsvAvDnsTreeName,
+        6u16 => .MsvAvFlags,
+        7u16 => .MsvAvTimestamp,
+        8u16 => .MsvAvSingleHost,
+        9u16 => .MsvAvTargetName,
+        10u16 => .MsvAvChannelBindings,
+        _ => .Unknown(raw),
+    }
+}
+
+/// Convert `AvId` back to raw `u16`.
+@inline(always)
+pub fn AvId.to_u16(id: AvId) -> u16 {
+    match id {
+        .MsvAvEOL => 0u16,
+        .MsvAvNbComputerName => 1u16,
+        .MsvAvNbDomainName => 2u16,
+        .MsvAvDnsComputerName => 3u16,
+        .MsvAvDnsDomainName => 4u16,
+        .MsvAvDnsTreeName => 5u16,
+        .MsvAvFlags => 6u16,
+        .MsvAvTimestamp => 7u16,
+        .MsvAvSingleHost => 8u16,
+        .MsvAvTargetName => 9u16,
+        .MsvAvChannelBindings => 10u16,
+        .Unknown(v) => v,
+    }
+}
+
+/// Decoded MS-NLMP §2.2.2.2 `Single_Host_Data` (`MsvAvSingleHost`, 48 bytes).
+@derive(Copy, Eq, Show)
+pub struct SingleHostView {
+    /// Structure size (`>= 48`).
+    pub size: u32
+    /// Reserved 4 bytes (`Z4`, must be 0).
+    pub z4: u32
+    /// 8-byte platform-specific custom data.
+    pub custom_data: [u8; 8]
+    /// 32-byte machine identifier.
+    pub machine_id: [u8; 32]
+}
+
+/// Zero-copy view of a single `AV_PAIR` entry inside `TargetInfo` or `NTLMv2_CLIENT_CHALLENGE`.
+@derive(Copy)
+pub struct AvPairView {
+    pub id: AvId
+    pub raw_id: u16
+    pub value: [u8]
+}
+
+/// Decode a 4-byte LE `MsvAvFlags` value.
+@inline
+pub fn AvPairView.as_flags(av: AvPairView) -> u32 fails { NtlmError } {
+    if av.value.len() != 4u64 {
+        fail .InvalidAvPairValueLength { av_id: av.raw_id, expected: 4u64, actual: av.value.len() }
+    }
+    std.bytes.load_u32_le(av.value, 0u64)
+}
+
+/// Decode an 8-byte LE `MsvAvTimestamp` Windows FILETIME value (100ns ticks since 1601-01-01).
+@inline
+pub fn AvPairView.as_timestamp(av: AvPairView) -> u64 fails { NtlmError } {
+    if av.value.len() != 8u64 {
+        fail .InvalidAvPairValueLength { av_id: av.raw_id, expected: 8u64, actual: av.value.len() }
+    }
+    std.bytes.load_u64_le(av.value, 0u64)
+}
+
+/// Decode a 16-byte `MsvAvChannelBindings` MD5 digest.
+@inline
+pub fn AvPairView.as_channel_bindings(av: AvPairView) -> [u8; 16] fails { NtlmError } {
+    if av.value.len() != 16u64 {
+        fail .InvalidAvPairValueLength { av_id: av.raw_id, expected: 16u64, actual: av.value.len() }
+    }
+    load_array_16(av.value, 0u64)
+}
+
+/// Decode a 48-byte `MsvAvSingleHost` `Single_Host_Data` payload.
+pub fn AvPairView.as_single_host(av: AvPairView) -> SingleHostView fails { NtlmError } {
+    if av.value.len() < 48u64 {
+        fail .InvalidAvPairValueLength { av_id: av.raw_id, expected: 48u64, actual: av.value.len() }
+    }
+    SingleHostView {
+        size: std.bytes.load_u32_le(av.value, 0u64),
+        z4: std.bytes.load_u32_le(av.value, 4u64),
+        custom_data: load_array_8(av.value, 8u64),
+        machine_id: load_array_32(av.value, 16u64),
+    }
+}
+
+/// Decode a UTF-16LE string `AV_PAIR` value into UTF-8 inside `out` (zero heap allocations).
+@inline
+pub fn AvPairView.decode_utf8_into(av: AvPairView, mut out: [u8]) -> u64 fails { NtlmError } {
+    utf8_from_utf16le_into(av.value, mut out)?
+}
+
+/// Zero-allocation `@derive(Copy)` streaming iterator over MS-NLMP `AV_PAIR` entries.
+///
+/// Yields each `AvPairView` in wire order including `MsvAvEOL`, and stops cleanly after `MsvAvEOL`
+/// (leaving any trailing `Z(4)` bytes in `NTLMv2_CLIENT_CHALLENGE` unconsumed).
+@derive(Copy)
+pub struct TargetInfoIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv done: bool
+}
+
+/// Create a zero-allocation `TargetInfoIter` over raw `AV_PAIR` bytes.
+@inline(always)
+pub fn TargetInfoIter.new(buf: [u8]) -> TargetInfoIter {
+    TargetInfoIter { buf, pos: 0u64, done: false }
+}
+
+/// Advance the iterator and return the next `AvPairView`, or `.None` at end/after `MsvAvEOL`.
+pub fn TargetInfoIter.next(mut it: TargetInfoIter) -> Option<AvPairView> fails { NtlmError } {
+    if it.done || it.pos >= it.buf.len() {
+        return .None
+    }
+    let avail: u64 = it.buf.len() - it.pos
+    if avail < 4u64 {
+        fail .InvalidAvPair { offset: it.pos, av_id: 0u16, length: 0u16 }
+    }
+    let raw_id: u16 = std.bytes.load_u16_le(it.buf, it.pos)
+    let av_len_u16: u16 = std.bytes.load_u16_le(it.buf, it.pos + 2u64)
+    let av_len: u64 = av_len_u16.to_u64()
+    if av_len > avail - 4u64 {
+        fail .InvalidAvPair { offset: it.pos, av_id: raw_id, length: av_len_u16 }
+    }
+    if raw_id == AV_ID_EOL {
+        if av_len != 0u64 {
+            fail .InvalidAvPair { offset: it.pos, av_id: raw_id, length: av_len_u16 }
+        }
+        let val: [u8] = it.buf[it.pos + 4u64..it.pos + 4u64]
+        it.pos += 4u64
+        it.done = true
+        return .Some(AvPairView { id: .MsvAvEOL, raw_id, value: val })
+    }
+    let start: u64 = it.pos + 4u64
+    let end: u64 = start + av_len
+    it.pos = end
+    .Some(AvPairView {
+        id: AvId.from_u16(raw_id),
+        raw_id,
+        value: it.buf[start..end],
+    })
+}
+
+/// Find the first `AV_PAIR` matching `av_id` without allocating.
+pub fn TargetInfoIter.find(mut it: TargetInfoIter, av_id: u16) -> Option<AvPairView> fails { NtlmError } {
+    loop {
+        let .Some(av) = it.next()? else { return .None }
+        if av.raw_id == av_id {
+            return .Some(av)
+        }
+    }
+}
+
+/// Remaining unconsumed bytes after the iterator's current cursor.
+@inline(always)
+pub fn TargetInfoIter.remaining(it: TargetInfoIter) -> [u8] {
+    it.buf[it.pos..it.buf.len()]
+}
+
+/// Find the first `AV_PAIR` matching `av_id` inside `buf` without allocating.
+pub fn find_av_pair_in(buf: [u8], av_id: u16) -> Option<AvPairView> fails { NtlmError } {
+    let n: u64 = buf.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let avail: u64 = n - pos
+        if avail < 4u64 {
+            fail .InvalidAvPair { offset: pos, av_id: 0u16, length: 0u16 }
+        }
+        let raw_id: u16 = std.bytes.load_u16_le(buf, pos)
+        let av_len_u16: u16 = std.bytes.load_u16_le(buf, pos + 2u64)
+        let av_len: u64 = av_len_u16.to_u64()
+        if av_len > avail - 4u64 {
+            fail .InvalidAvPair { offset: pos, av_id: raw_id, length: av_len_u16 }
+        }
+        if raw_id == AV_ID_EOL {
+            if av_len != 0u64 {
+                fail .InvalidAvPair { offset: pos, av_id: raw_id, length: av_len_u16 }
+            }
+            if av_id == AV_ID_EOL {
+                return .Some(AvPairView { id: .MsvAvEOL, raw_id, value: buf[pos + 4u64..pos + 4u64] })
+            }
+            return .None
+        }
+        let start: u64 = pos + 4u64
+        let end: u64 = start + av_len
+        if raw_id == av_id {
+            return .Some(AvPairView {
+                id: AvId.from_u16(raw_id),
+                raw_id,
+                value: buf[start..end],
+            })
+        }
+        pos = end
+    }
+    .None
+}
+
+/// Validate all `AV_PAIR` entries in `buf` and return the number of pairs parsed (including EOL).
+pub fn validate_target_info(buf: [u8]) -> u64 fails { NtlmError } {
+    let it: TargetInfoIter = TargetInfoIter.new(buf)
+    let count: u64 = 0u64
+    loop {
+        let .Some(_) = it.next()? else { break }
+        count += 1u64
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Type 1: NegotiateView (MS-NLMP §2.2.1.1)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of an MS-NLMP Type 1 `NEGOTIATE_MESSAGE`.
+///
+/// Per MS-NLMP §2.2.1.1, `domain_name` and `workstation` in Type 1 are always OEM-encoded.
+@derive(Copy)
+pub struct NegotiateView {
+    pub flags: NegotiateFlags
+    pub domain_name: [u8]
+    pub workstation: [u8]
+    pub version: Option<Version>
+}
+
+/// Parse a Type 1 `NEGOTIATE_MESSAGE` with zero heap allocations.
+///
+/// Supports minimal 16-byte Type 1 (no domain/workstation/version), standard 32-byte Type 1
+/// (no version), and 40+ byte Type 1 with `Version`.
+pub fn NegotiateView.parse(buf: [u8]) -> NegotiateView fails { NtlmError } {
+    let mtype: MessageType = peek_message_type(buf)?
+    if !(mtype is .Negotiate) {
+        fail .InvalidMessageType { found: mtype.to_u32() }
+    }
+    let n: u64 = buf.len()
+    if n < 16u64 {
+        fail .Truncated { needed: 16u64, available: n }
+    }
+    let flags: NegotiateFlags = NegotiateFlags.new(std.bytes.load_u32_le(buf, 12u64))
+
+    if n < 32u64 {
+        if flags.has(FLAG_NEGOTIATE_OEM_DOMAIN_SUPPLIED)
+            || flags.has(FLAG_NEGOTIATE_OEM_WORKSTATION_SUPPLIED)
+            || flags.has_version()
+        {
+            fail .Truncated { needed: 32u64, available: n }
+        }
+        return NegotiateView {
+            flags,
+            domain_name: buf[0u64..0u64],
+            workstation: buf[0u64..0u64],
+            version: .None,
+        }
+    }
+
+    let dom_ref: FieldRef = FieldRef.parse(buf, 16u64)?
+    let ws_ref: FieldRef = FieldRef.parse(buf, 24u64)?
+
+    let version: Option<Version> = if flags.has_version() {
+        if n < 40u64 {
+            fail .Truncated { needed: 40u64, available: n }
+        }
+        .Some(Version.parse(buf, 32u64)?)
+    } else {
+        .None
+    }
+
+    let min_payload: u64 = if flags.has_version() { 40u64 } else { 32u64 }
+    let domain_name: [u8] = dom_ref.slice(buf, min_payload)?
+    let workstation: [u8] = ws_ref.slice(buf, min_payload)?
+
+    NegotiateView {
+        flags,
+        domain_name,
+        workstation,
+        version,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type 2: ChallengeView (MS-NLMP §2.2.1.2)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of an MS-NLMP Type 2 `CHALLENGE_MESSAGE`.
+@derive(Copy)
+pub struct ChallengeView {
+    /// Raw wire `TargetName` bytes (UTF-16LE if `flags.is_unicode()`, OEM if `flags.is_oem()`).
+    pub target_name: [u8]
+    pub flags: NegotiateFlags
+    /// 8-byte server nonce (`ServerChallenge`).
+    pub server_challenge: [u8; 8]
+    /// 8-byte `Reserved` / context field (bytes `32..40`).
+    pub reserved: [u8; 8]
+    /// Raw wire `TargetInfo` `AV_PAIR` sequence (stream via `target_info_iter()`).
+    pub target_info: [u8]
+    pub version: Option<Version>
+}
+
+/// Parse a Type 2 `CHALLENGE_MESSAGE` with zero heap allocations.
+pub fn ChallengeView.parse(buf: [u8]) -> ChallengeView fails { NtlmError } {
+    let mtype: MessageType = peek_message_type(buf)?
+    if !(mtype is .Challenge) {
+        fail .InvalidMessageType { found: mtype.to_u32() }
+    }
+    let n: u64 = buf.len()
+    if n < 32u64 {
+        fail .Truncated { needed: 32u64, available: n }
+    }
+    let target_name_ref: FieldRef = FieldRef.parse(buf, 12u64)?
+    let flags: NegotiateFlags = NegotiateFlags.new(std.bytes.load_u32_le(buf, 20u64))
+    let server_challenge: [u8; 8] = load_array_8(buf, 24u64)
+
+    if n < 48u64 {
+        if flags.has_target_info() || flags.has_version() {
+            fail .Truncated { needed: 48u64, available: n }
+        }
+        let target_name: [u8] = target_name_ref.slice(buf, 32u64)?
+        return ChallengeView {
+            target_name,
+            flags,
+            server_challenge,
+            reserved: [0u8; 8],
+            target_info: buf[0u64..0u64],
+            version: .None,
+        }
+    }
+
+    let reserved: [u8; 8] = load_array_8(buf, 32u64)
+    let target_info_ref: FieldRef = FieldRef.parse(buf, 40u64)?
+
+    let version: Option<Version> = if flags.has_version() {
+        if n < 56u64 {
+            fail .Truncated { needed: 56u64, available: n }
+        }
+        .Some(Version.parse(buf, 48u64)?)
+    } else {
+        .None
+    }
+
+    let min_payload: u64 = if flags.has_version() { 56u64 } else { 48u64 }
+    let target_name: [u8] = target_name_ref.slice(buf, min_payload)?
+    let target_info: [u8] = target_info_ref.slice(buf, min_payload)?
+
+    ChallengeView {
+        target_name,
+        flags,
+        server_challenge,
+        reserved,
+        target_info,
+        version,
+    }
+}
+
+/// Create a zero-allocation `TargetInfoIter` over this Challenge's `target_info` `AV_PAIR`s.
+@inline(always)
+pub fn ChallengeView.target_info_iter(v: ChallengeView) -> TargetInfoIter {
+    TargetInfoIter.new(v.target_info)
+}
+
+/// Find the first `AV_PAIR` matching `av_id` in this Challenge's `target_info`.
+@inline
+pub fn ChallengeView.find_av_pair(v: ChallengeView, av_id: u16) -> Option<AvPairView> fails { NtlmError } {
+    find_av_pair_in(v.target_info, av_id)?
+}
+
+/// Extract the `MsvAvTimestamp` FILETIME (if present in `target_info`).
+pub fn ChallengeView.timestamp(v: ChallengeView) -> Option<u64> fails { NtlmError } {
+    match v.find_av_pair(AV_ID_TIMESTAMP)? {
+        .Some(av) => .Some(av.as_timestamp()?),
+        .None => .None,
+    }
+}
+
+/// Decode `target_name` into UTF-8 inside `out` using `v.flags` (zero heap allocations).
+@inline
+pub fn ChallengeView.decode_target_name_into(v: ChallengeView, mut out: [u8]) -> u64 fails { NtlmError } {
+    decode_ntlm_string_into(v.flags, v.target_name, mut out)?
+}
+
+// ---------------------------------------------------------------------------
+// Type 3: NtlmV2ResponseView & AuthenticateView (MS-NLMP §2.2.2.7 & §2.2.1.3)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of an NTLMv2 `NtChallengeResponse` (`NTProofStr || NTLMv2_CLIENT_CHALLENGE`).
+pub struct NtlmV2ResponseView {
+    /// 16-byte `NTProofStr` (`HMAC-MD5(ResponseKeyNT, ServerChallenge || client_challenge_blob)`).
+    pub nt_proof_str: [u8; 16]
+    /// `RespType` (must be `0x01`).
+    pub resp_type: u8
+    /// `HiRespType` (must be `0x01`).
+    pub hi_resp_type: u8
+    /// `Reserved1` (bytes `18..20`).
+    pub reserved1: u16
+    /// `Reserved2` (bytes `20..24`).
+    pub reserved2: u32
+    /// 64-bit Windows FILETIME (`TimeStamp`, bytes `24..32` LE).
+    pub timestamp: u64
+    /// 8-byte client nonce (`ChallengeFromClient`, bytes `32..40`).
+    pub client_challenge: [u8; 8]
+    /// `Reserved3` (bytes `40..44`).
+    pub reserved3: u32
+    /// Full `temp` / `NTLMv2_CLIENT_CHALLENGE` slice (`nt_response[16..]`).
+    pub client_challenge_blob: [u8]
+    /// Raw `AvPairs` slice (`nt_response[44..]`, stream via `target_info_iter()`).
+    pub av_pairs_raw: [u8]
+}
+
+/// Parse an NTLMv2 `NtChallengeResponse` slice with zero heap allocations.
+///
+/// Validates minimum 48-byte length (`16B NTProofStr + 28B header + >=4B MsvAvEOL`),
+/// `RespType == 1`, `HiRespType == 1`, and structural integrity of `AvPairs`.
+pub fn NtlmV2ResponseView.parse(nt_response: [u8]) -> NtlmV2ResponseView fails { NtlmError } {
+    let n: u64 = nt_response.len()
+    if n < 48u64 {
+        fail .InvalidNtlmV2Response { reason: 1u8 }
+    }
+    let resp_type: u8 = nt_response[16u64]
+    let hi_resp_type: u8 = nt_response[17u64]
+    if resp_type != 1u8 || hi_resp_type != 1u8 {
+        fail .InvalidNtlmV2Response { reason: 2u8 }
+    }
+    let av_pairs_raw: [u8] = nt_response[44u64..n]
+    let _ = validate_target_info(av_pairs_raw)?
+
+    NtlmV2ResponseView {
+        nt_proof_str: load_array_16(nt_response, 0u64),
+        resp_type,
+        hi_resp_type,
+        reserved1: std.bytes.load_u16_le(nt_response, 18u64),
+        reserved2: std.bytes.load_u32_le(nt_response, 20u64),
+        timestamp: std.bytes.load_u64_le(nt_response, 24u64),
+        client_challenge: load_array_8(nt_response, 32u64),
+        reserved3: std.bytes.load_u32_le(nt_response, 40u64),
+        client_challenge_blob: nt_response[16u64..n],
+        av_pairs_raw,
+    }
+}
+
+/// Create a zero-allocation `TargetInfoIter` over the embedded `AvPairs`.
+@inline(always)
+pub fn NtlmV2ResponseView.target_info_iter(v: NtlmV2ResponseView) -> TargetInfoIter {
+    TargetInfoIter.new(v.av_pairs_raw)
+}
+
+/// Find the first `AV_PAIR` matching `av_id` in the NTLMv2 response's `AvPairs`.
+@inline
+pub fn NtlmV2ResponseView.find_av_pair(v: NtlmV2ResponseView, av_id: u16) -> Option<AvPairView> fails { NtlmError } {
+    find_av_pair_in(v.av_pairs_raw, av_id)?
+}
+
+/// Extract `MsvAvFlags` (`u32`) if present inside the NTLMv2 response's `AvPairs`.
+pub fn NtlmV2ResponseView.av_flags(v: NtlmV2ResponseView) -> Option<u32> fails { NtlmError } {
+    match v.find_av_pair(AV_ID_FLAGS)? {
+        .Some(av) => .Some(av.as_flags()?),
+        .None => .None,
+    }
+}
+
+/// True if `MsvAvFlags` is present and has `AV_FLAG_MIC_PRESENT` (`0x00000002`) set.
+pub fn NtlmV2ResponseView.has_mic_flag(v: NtlmV2ResponseView) -> bool fails { NtlmError } {
+    match v.av_flags()? {
+        .Some(fl) => (fl & AV_FLAG_MIC_PRESENT) != 0u32,
+        .None => false,
+    }
+}
+
+/// Zero-copy view of an MS-NLMP Type 3 `AUTHENTICATE_MESSAGE`.
+pub struct AuthenticateView {
+    pub lm_challenge_response: [u8]
+    pub nt_challenge_response: [u8]
+    pub domain_name: [u8]
+    pub user_name: [u8]
+    pub workstation: [u8]
+    pub encrypted_random_session_key: [u8]
+    pub flags: NegotiateFlags
+    pub version: Option<Version>
+    /// 16-byte Message Integrity Code at offset `72..88` when `MsvAvFlags` carries `AV_FLAG_MIC_PRESENT`.
+    pub mic: Option<[u8; 16]>
+    /// Byte offset of the MIC field (`72` when `mic` is `.Some`, `0` when `.None`).
+    pub mic_offset: u64
+}
+
+@inline(always)
+priv fn min_nonzero_offset(cur: u64, f: FieldRef) -> u64 {
+    if f.len == 0u16 {
+        return cur
+    }
+    let off: u64 = f.offset.to_u64()
+    if off < cur { off } else { cur }
+}
+
+/// Parse a Type 3 `AUTHENTICATE_MESSAGE` with zero heap allocations.
+pub fn AuthenticateView.parse(buf: [u8]) -> AuthenticateView fails { NtlmError } {
+    let mtype: MessageType = peek_message_type(buf)?
+    if !(mtype is .Authenticate) {
+        fail .InvalidMessageType { found: mtype.to_u32() }
+    }
+    let n: u64 = buf.len()
+    if n < 64u64 {
+        fail .Truncated { needed: 64u64, available: n }
+    }
+
+    let lm_ref: FieldRef = FieldRef.parse(buf, 12u64)?
+    let nt_ref: FieldRef = FieldRef.parse(buf, 20u64)?
+    let dom_ref: FieldRef = FieldRef.parse(buf, 28u64)?
+    let user_ref: FieldRef = FieldRef.parse(buf, 36u64)?
+    let ws_ref: FieldRef = FieldRef.parse(buf, 44u64)?
+    let sk_ref: FieldRef = FieldRef.parse(buf, 52u64)?
+    let flags: NegotiateFlags = NegotiateFlags.new(std.bytes.load_u32_le(buf, 60u64))
+
+    let version: Option<Version> = if flags.has_version() {
+        if n < 72u64 {
+            fail .Truncated { needed: 72u64, available: n }
+        }
+        .Some(Version.parse(buf, 64u64)?)
+    } else {
+        .None
+    }
+
+    let min_hdr: u64 = if flags.has_version() { 72u64 } else { 64u64 }
+    let lm_challenge_response: [u8] = lm_ref.slice(buf, min_hdr)?
+    let nt_challenge_response: [u8] = nt_ref.slice(buf, min_hdr)?
+    let domain_name: [u8] = dom_ref.slice(buf, min_hdr)?
+    let user_name: [u8] = user_ref.slice(buf, min_hdr)?
+    let workstation: [u8] = ws_ref.slice(buf, min_hdr)?
+    let encrypted_random_session_key: [u8] = sk_ref.slice(buf, min_hdr)?
+
+    // Check MS-NLMP §2.2.1.3 MIC presence via MsvAvFlags bit 0x00000002 in NTLMv2 AvPairs.
+    let mic_flagged: bool = if nt_challenge_response.len() >= 48u64
+        && nt_challenge_response[16u64] == 1u8
+        && nt_challenge_response[17u64] == 1u8
+    {
+        let it: TargetInfoIter = TargetInfoIter.new(nt_challenge_response[44u64..nt_challenge_response.len()])
+        match it.find(AV_ID_FLAGS) catch {
+            NtlmError.InvalidAvPair { .. }
+            | NtlmError.InvalidAvPairValueLength { .. }
+            | NtlmError.Truncated { .. }
+            | NtlmError.InvalidSignature
+            | NtlmError.InvalidMessageType { .. }
+            | NtlmError.FieldOutOfBounds { .. }
+            | NtlmError.InvalidFieldMaxLen { .. }
+            | NtlmError.InvalidUtf8 { .. }
+            | NtlmError.InvalidUtf16 { .. }
+            | NtlmError.NeitherUnicodeNorOem
+            | NtlmError.InvalidNtlmV2Response { .. }
+            | NtlmError.InvalidMic { .. }
+            | NtlmError.AuthenticationFailed
+            | NtlmError.FieldTooLarge { .. }
+            | NtlmError.BufferTooSmall { .. }
+            | NtlmError.IntegerOverflow => .None,
+        } {
+            .Some(av) => {
+                if av.value.len() == 4u64 {
+                    (std.bytes.load_u32_le(av.value, 0u64) & AV_FLAG_MIC_PRESENT) != 0u32
+                } else {
+                    false
+                }
+            },
+            .None => false,
+        }
+    } else {
+        false
+    }
+
+    let mic: Option<[u8; 16]> = .None
+    let mic_offset: u64 = 0u64
+    if mic_flagged {
+        // Per MS-NLMP §2.2.1.3, when MIC is present the 8B Version slot (64..72) is always
+        // present (zeroed if NEGOTIATE_VERSION is unset) and MIC occupies bytes 72..88.
+        let min_payload: u64 = n
+        min_payload = min_nonzero_offset(min_payload, lm_ref)
+        min_payload = min_nonzero_offset(min_payload, nt_ref)
+        min_payload = min_nonzero_offset(min_payload, dom_ref)
+        min_payload = min_nonzero_offset(min_payload, user_ref)
+        min_payload = min_nonzero_offset(min_payload, ws_ref)
+        min_payload = min_nonzero_offset(min_payload, sk_ref)
+        if n < 88u64 || min_payload < 88u64 {
+            fail .InvalidMic { offset: 72u64 }
+        }
+        mic = .Some(load_array_16(buf, 72u64))
+        mic_offset = 72u64
+    }
+
+    AuthenticateView {
+        lm_challenge_response,
+        nt_challenge_response,
+        domain_name,
+        user_name,
+        workstation,
+        encrypted_random_session_key,
+        flags,
+        version,
+        mic,
+        mic_offset,
+    }
+}
+
+/// Parse this Authenticate message's `nt_challenge_response` as an NTLMv2 response view.
+@inline
+pub fn AuthenticateView.ntlmv2_response(v: AuthenticateView) -> NtlmV2ResponseView fails { NtlmError } {
+    NtlmV2ResponseView.parse(v.nt_challenge_response)?
+}
+
+/// Decode `domain_name` into UTF-8 inside `out` using `v.flags` (zero heap allocations).
+@inline
+pub fn AuthenticateView.decode_domain_into(v: AuthenticateView, mut out: [u8]) -> u64 fails { NtlmError } {
+    decode_ntlm_string_into(v.flags, v.domain_name, mut out)?
+}
+
+/// Decode `user_name` into UTF-8 inside `out` using `v.flags` (zero heap allocations).
+@inline
+pub fn AuthenticateView.decode_user_into(v: AuthenticateView, mut out: [u8]) -> u64 fails { NtlmError } {
+    decode_ntlm_string_into(v.flags, v.user_name, mut out)?
+}
+
+/// Decode `workstation` into UTF-8 inside `out` using `v.flags` (zero heap allocations).
+@inline
+pub fn AuthenticateView.decode_workstation_into(v: AuthenticateView, mut out: [u8]) -> u64 fails { NtlmError } {
+    decode_ntlm_string_into(v.flags, v.workstation, mut out)?
+}
+
+// ---------------------------------------------------------------------------
+// Unified Message Dispatch
+// ---------------------------------------------------------------------------
+
+/// Tagged union of any valid MS-NLMP wire message view (`0` heap allocations).
+pub enum NtlmMessageView {
+    Negotiate(NegotiateView)
+    Challenge(ChallengeView)
+    Authenticate(AuthenticateView)
+}
+
+/// Parse any MS-NLMP wire message (Type 1, Type 2, or Type 3) with zero heap allocations.
+pub fn parse_message(buf: [u8]) -> NtlmMessageView fails { NtlmError } {
+    match peek_message_type(buf)? {
+        .Negotiate => .Negotiate(NegotiateView.parse(buf)?),
+        .Challenge => .Challenge(ChallengeView.parse(buf)?),
+        .Authenticate => .Authenticate(AuthenticateView.parse(buf)?),
+        .Unknown(raw) => fail .InvalidMessageType { found: raw },
+    }
+}

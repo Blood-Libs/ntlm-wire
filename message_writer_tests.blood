@@ -1,0 +1,656 @@
+/// Wire parser, writer, `AvPairWriter`, MIC handshake, and malformed-input rejection tests
+/// for `ntlm_wire`.
+namespace ntlm_wire
+
+test "negotiate_type1_roundtrip_all_variants" {
+    // 1. Minimal 16-byte Type 1 (no domain/workstation/version)
+    let min16: [u8; 16] = [
+        0x4Eu8, 0x54u8, 0x4Cu8, 0x4Du8, 0x53u8, 0x53u8, 0x50u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x02u8, 0x00u8, 0x00u8,
+    ]
+    let v0: NegotiateView = NegotiateView.parse(min16)?
+    assert v0.flags.raw == 0x0000_0205u32
+    assert v0.domain_name.len() == 0u64
+    assert v0.workstation.len() == 0u64
+    assert v0.version is .None
+
+    // 2. Standard 32-byte header without Version
+    let f1: NegotiateFlags = NegotiateFlags.new(
+        FLAG_NEGOTIATE_OEM
+            | FLAG_REQUEST_TARGET
+            | FLAG_NEGOTIATE_NTLM
+            | FLAG_NEGOTIATE_OEM_DOMAIN_SUPPLIED
+            | FLAG_NEGOTIATE_OEM_WORKSTATION_SUPPLIED,
+    )
+    let raw1: Vec<u8> = build_negotiate(f1, "CORP", "WKSTN01", .None)?
+    assert raw1.len() == 32u64 + 4u64 + 7u64
+    let v1: NegotiateView = NegotiateView.parse(raw1.view_of())?
+    assert v1.flags == f1
+    assert slice_eq(v1.domain_name, "CORP")
+    assert slice_eq(v1.workstation, "WKSTN01")
+    assert v1.version is .None
+
+    // 3. Full 40-byte header with Version
+    let f2: NegotiateFlags = f1.with(FLAG_NEGOTIATE_VERSION | FLAG_NEGOTIATE_128 | FLAG_NEGOTIATE_56)
+    let ver: Version = Version.default_v15()
+    let raw2: Vec<u8> = build_negotiate(f2, "AMER", "LAPTOP-99", .Some(ver))?
+    assert raw2.len() == 40u64 + 4u64 + 9u64
+    match parse_message(raw2.view_of())? {
+        .Negotiate(v2) => {
+            assert v2.flags == f2
+            assert slice_eq(v2.domain_name, "AMER")
+            assert slice_eq(v2.workstation, "LAPTOP-99")
+            assert v2.version == .Some(ver)
+        },
+        _ => assert false,
+    }
+}
+
+test "challenge_type2_roundtrip_all_11_av_pairs_and_unknown" {
+    let custom: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+    let mach: [u8; 32] = [0xABu8; 32]
+    let cb: [u8; 16] = [0xCDu8; 16]
+    let ts: u64 = 133_800_000_000_000_000u64
+
+    let aw: AvPairWriter = AvPairWriter.new()
+    aw.add_nb_computer_name("DC01")?
+    aw.add_nb_domain_name("CORP")?
+    aw.add_dns_computer_name("dc01.corp.example")?
+    aw.add_dns_domain_name("corp.example")?
+    aw.add_dns_tree_name("example")?
+    aw.add_flags(AV_FLAG_CONSTRAINED | AV_FLAG_MIC_PRESENT)
+    aw.add_timestamp(ts)
+    aw.add_single_host(custom, mach)
+    aw.add_target_name("HTTP/dc01.corp.example")?
+    aw.add_channel_bindings(cb)?
+    aw.add_raw(0x00FFu16, [0xDEu8, 0xADu8])?
+    let tinfo: Vec<u8> = aw.finish()
+
+    // Compare against SliceAvPairWriter byte-for-byte
+    let sbuf: [u8; 512] = [0u8; 512]
+    let sw: SliceAvPairWriter = SliceAvPairWriter.new()
+    sw.add_utf16_str(mut sbuf, AV_ID_NB_COMPUTER_NAME, "DC01")?
+    sw.add_utf16_str(mut sbuf, AV_ID_NB_DOMAIN_NAME, "CORP")?
+    sw.add_utf16_str(mut sbuf, AV_ID_DNS_COMPUTER_NAME, "dc01.corp.example")?
+    sw.add_utf16_str(mut sbuf, AV_ID_DNS_DOMAIN_NAME, "corp.example")?
+    sw.add_utf16_str(mut sbuf, AV_ID_DNS_TREE_NAME, "example")?
+    sw.add_flags(mut sbuf, AV_FLAG_CONSTRAINED | AV_FLAG_MIC_PRESENT)?
+    sw.add_timestamp(mut sbuf, ts)?
+    sw.add_single_host(mut sbuf, custom, mach)?
+    sw.add_utf16_str(mut sbuf, AV_ID_TARGET_NAME, "HTTP/dc01.corp.example")?
+    sw.add_channel_bindings(mut sbuf, cb)?
+    sw.add_raw(mut sbuf, 0x00FFu16, [0xDEu8, 0xADu8])?
+    let slen: u64 = sw.finish(mut sbuf)?
+    assert slice_eq(sbuf[0u64..slen], tinfo.view_of())
+
+    let flags: NegotiateFlags = NegotiateFlags.new(
+        FLAG_NEGOTIATE_UNICODE
+            | FLAG_REQUEST_TARGET
+            | FLAG_NEGOTIATE_NTLM
+            | FLAG_TARGET_TYPE_DOMAIN
+            | FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | FLAG_NEGOTIATE_TARGET_INFO
+            | FLAG_NEGOTIATE_VERSION
+            | FLAG_NEGOTIATE_128
+            | FLAG_NEGOTIATE_56,
+    )
+    let sc: [u8; 8] = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8]
+    let ver: Version = Version.new(10u8, 0u8, 20348u16, NTLMSSP_REVISION_W2K3)
+    let chal_wire: Vec<u8> = build_challenge(
+        flags,
+        "CORP",
+        sc,
+        [0u8; 8],
+        tinfo.view_of(),
+        .Some(ver),
+    )?
+
+    let cv: ChallengeView = ChallengeView.parse(chal_wire.view_of())?
+    assert cv.flags == flags
+    assert slice_eq(cv.server_challenge, sc)
+    assert cv.version == .Some(ver)
+    assert cv.timestamp()? == .Some(ts)
+
+    let name_buf: [u8; 64] = [0u8; 64]
+    let nlen: u64 = cv.decode_target_name_into(mut name_buf)?
+    assert slice_eq(name_buf[0u64..nlen], "CORP")
+
+    // Iterate all 12 entries (11 + MsvAvEOL)
+    let it: TargetInfoIter = cv.target_info_iter()
+    let seen: u64 = 0u64
+    let tmp: [u8; 64] = [0u8; 64]
+    loop {
+        let .Some(av) = it.next()? else { break }
+        match av.id {
+            .MsvAvNbComputerName => {
+                let l: u64 = av.decode_utf8_into(mut tmp)?
+                assert slice_eq(tmp[0u64..l], "DC01")
+            },
+            .MsvAvNbDomainName => {
+                let l: u64 = av.decode_utf8_into(mut tmp)?
+                assert slice_eq(tmp[0u64..l], "CORP")
+            },
+            .MsvAvDnsComputerName => {
+                let l: u64 = av.decode_utf8_into(mut tmp)?
+                assert slice_eq(tmp[0u64..l], "dc01.corp.example")
+            },
+            .MsvAvDnsDomainName => {
+                let l: u64 = av.decode_utf8_into(mut tmp)?
+                assert slice_eq(tmp[0u64..l], "corp.example")
+            },
+            .MsvAvDnsTreeName => {
+                let l: u64 = av.decode_utf8_into(mut tmp)?
+                assert slice_eq(tmp[0u64..l], "example")
+            },
+            .MsvAvFlags => assert av.as_flags()? == (AV_FLAG_CONSTRAINED | AV_FLAG_MIC_PRESENT),
+            .MsvAvTimestamp => assert av.as_timestamp()? == ts,
+            .MsvAvSingleHost => {
+                let sh: SingleHostView = av.as_single_host()?
+                assert sh.size == 48u32 && sh.z4 == 0u32
+                assert slice_eq(sh.custom_data, custom)
+                assert slice_eq(sh.machine_id, mach)
+            },
+            .MsvAvTargetName => {
+                let l: u64 = av.decode_utf8_into(mut tmp)?
+                assert slice_eq(tmp[0u64..l], "HTTP/dc01.corp.example")
+            },
+            .MsvAvChannelBindings => assert ct_eq_16(av.as_channel_bindings()?, cb),
+            .Unknown(id) => {
+                assert id == 0x00FFu16
+                assert av.value.len() == 2u64 && av.value[0u64] == 0xDEu8 && av.value[1u64] == 0xADu8
+            },
+            .MsvAvEOL => assert av.value.len() == 0u64,
+        }
+        seen += 1u64
+    }
+    assert seen == 12u64
+}
+
+test "full_3_message_ntlmv2_handshake_with_mic_and_tamper_rejection" {
+    let ver: Version = Version.default_v15()
+    let neg_flags: NegotiateFlags = NegotiateFlags.new(
+        FLAG_NEGOTIATE_OEM
+            | FLAG_REQUEST_TARGET
+            | FLAG_NEGOTIATE_NTLM
+            | FLAG_NEGOTIATE_OEM_DOMAIN_SUPPLIED
+            | FLAG_NEGOTIATE_OEM_WORKSTATION_SUPPLIED
+            | FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | FLAG_NEGOTIATE_VERSION
+            | FLAG_NEGOTIATE_128
+            | FLAG_NEGOTIATE_56,
+    )
+    let neg_wire: Vec<u8> = build_negotiate(neg_flags, "ACME", "DEV-BOX-07", .Some(ver))?
+
+    let ts: u64 = 133_901_234_567_890_000u64
+    let aw: AvPairWriter = AvPairWriter.new()
+    aw.add_nb_computer_name("AUTH01")?
+    aw.add_nb_domain_name("ACME")?
+    aw.add_dns_computer_name("auth01.acme.internal")?
+    aw.add_dns_domain_name("acme.internal")?
+    aw.add_flags(AV_FLAG_MIC_PRESENT)
+    aw.add_timestamp(ts)
+    let tinfo: Vec<u8> = aw.finish()
+
+    let sc: [u8; 8] = [0x9Au8, 0x8Bu8, 0x7Cu8, 0x6Du8, 0x5Eu8, 0x4Fu8, 0x30u8, 0x21u8]
+    let cc: [u8; 8] = [0xF1u8, 0xE2u8, 0xD3u8, 0xC4u8, 0xB5u8, 0xA6u8, 0x97u8, 0x88u8]
+    let chal_flags: NegotiateFlags = NegotiateFlags.new(
+        FLAG_NEGOTIATE_UNICODE
+            | FLAG_REQUEST_TARGET
+            | FLAG_NEGOTIATE_NTLM
+            | FLAG_TARGET_TYPE_DOMAIN
+            | FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | FLAG_NEGOTIATE_TARGET_INFO
+            | FLAG_NEGOTIATE_VERSION
+            | FLAG_NEGOTIATE_128
+            | FLAG_NEGOTIATE_56,
+    )
+    let chal_wire: Vec<u8> = build_challenge(
+        chal_flags,
+        "ACME",
+        sc,
+        [0u8; 8],
+        tinfo.view_of(),
+        .Some(ver),
+    )?
+
+    let auth_wire: Vec<u8> = build_authenticate_ntlmv2_with_mic(
+        neg_wire.view_of(),
+        chal_wire.view_of(),
+        sc,
+        tinfo.view_of(),
+        "alice.smith",
+        "ACME",
+        "Correct-Horse-Battery-Staple!",
+        "DEV-BOX-07",
+        chal_flags,
+        cc,
+        ts,
+        .Some(ver),
+        true,
+    )?
+
+    // Parse & verify MIC present
+    let av: AuthenticateView = AuthenticateView.parse(auth_wire.view_of())?
+    assert av.mic is .Some(_)
+    assert av.mic_offset == 72u64
+    let v2: NtlmV2ResponseView = av.ntlmv2_response()?
+    assert v2.has_mic_flag()?
+    assert v2.timestamp == ts
+    assert slice_eq(v2.client_challenge, cc)
+
+    let dbuf: [u8; 64] = [0u8; 64]
+    let ubuf: [u8; 64] = [0u8; 64]
+    let wbuf: [u8; 64] = [0u8; 64]
+    let dl: u64 = av.decode_domain_into(mut dbuf)?
+    let ul: u64 = av.decode_user_into(mut ubuf)?
+    let wl: u64 = av.decode_workstation_into(mut wbuf)?
+    assert slice_eq(dbuf[0u64..dl], "ACME")
+    assert slice_eq(ubuf[0u64..ul], "alice.smith")
+    assert slice_eq(wbuf[0u64..wl], "DEV-BOX-07")
+
+    // Full cryptographic + MIC verification passes
+    let verified: VerifiedNtlmV2 = verify_ntlmv2_authenticate_with_mic(
+        neg_wire.view_of(),
+        chal_wire.view_of(),
+        auth_wire.view_of(),
+        "Correct-Horse-Battery-Staple!",
+    )?
+    assert verified.timestamp == ts
+    assert slice_eq(verified.client_challenge, cc)
+
+    // Wrong password fails AuthenticationFailed
+    let wrong_pw: bool = {
+        let _ = verify_ntlmv2_authenticate_with_mic(
+            neg_wire.view_of(),
+            chal_wire.view_of(),
+            auth_wire.view_of(),
+            "Wrong-Password!",
+        )?
+        false
+    } catch {
+        NtlmError.AuthenticationFailed => true,
+        _ => ?,
+    }
+    assert wrong_pw
+
+    // Tampered Negotiate message breaks MIC
+    let bad_neg: Vec<u8> = neg_wire.clone()
+    bad_neg[12u64] = bad_neg[12u64] ^ 0x04u8
+    let bad_mic_neg: bool = {
+        let _ = verify_ntlmv2_authenticate_with_mic(
+            bad_neg.view_of(),
+            chal_wire.view_of(),
+            auth_wire.view_of(),
+            "Correct-Horse-Battery-Staple!",
+        )?
+        false
+    } catch {
+        NtlmError.AuthenticationFailed => true,
+        _ => ?,
+    }
+    assert bad_mic_neg
+
+    // Tampered MIC byte fails
+    let bad_auth: Vec<u8> = auth_wire.clone()
+    bad_auth[75u64] = bad_auth[75u64] ^ 0x80u8
+    let bad_mic_val: bool = {
+        let _ = verify_ntlmv2_authenticate_with_mic(
+            neg_wire.view_of(),
+            chal_wire.view_of(),
+            bad_auth.view_of(),
+            "Correct-Horse-Battery-Staple!",
+        )?
+        false
+    } catch {
+        NtlmError.AuthenticationFailed => true,
+        _ => ?,
+    }
+    assert bad_mic_val
+}
+
+test "oem_authenticate_and_zero_lm_response_ms_nlmp_3_3_2" {
+    let sc: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let cc: [u8; 8] = [8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8]
+    let ts: u64 = 133_500_000_000_000_000u64
+
+    let aw: AvPairWriter = AvPairWriter.new()
+    aw.add_nb_domain_name("OEMDOM")?
+    aw.add_timestamp(ts)
+    let tinfo: Vec<u8> = aw.finish()
+
+    // OEM-only flags on Authenticate
+    let oem_flags: NegotiateFlags = NegotiateFlags.new(
+        FLAG_NEGOTIATE_OEM
+            | FLAG_NEGOTIATE_NTLM
+            | FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | FLAG_NEGOTIATE_TARGET_INFO,
+    )
+    let auth: Vec<u8> = build_authenticate_ntlmv2(
+        sc,
+        tinfo.view_of(),
+        "bob",
+        "OEMDOM",
+        "oem-secret",
+        "TERM01",
+        oem_flags,
+        cc,
+        ts,
+        .None,
+        false,
+    )?
+
+    let v: VerifiedNtlmV2 = verify_ntlmv2_authenticate(auth.view_of(), sc, "oem-secret")?
+    assert v.timestamp == ts
+
+    // Zero out the 24-byte LMv2 response (MS-NLMP §3.3.2 when MsvAvTimestamp is present)
+    let zero_lm: Vec<u8> = auth.clone()
+    let i: u64 = 64u64
+    while i < 88u64 {
+        zero_lm[i] = 0u8
+        i += 1u64
+    }
+    let v2: VerifiedNtlmV2 = verify_ntlmv2_authenticate(zero_lm.view_of(), sc, "oem-secret")?
+    assert ct_eq_16(v2.nt_proof_str, v.nt_proof_str)
+
+    // Corrupting 1 byte of non-zero LMv2 response MUST fail AuthenticationFailed
+    let bad_lm: Vec<u8> = auth.clone()
+    bad_lm[64u64] = bad_lm[64u64] ^ 0x01u8
+    let rejected: bool = {
+        let _ = verify_ntlmv2_authenticate(bad_lm.view_of(), sc, "oem-secret")?
+        false
+    } catch {
+        NtlmError.AuthenticationFailed => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "structural_validation_rejects_malformed_and_oob_inputs" {
+    // 1. Truncated < 12 bytes
+    let r1: bool = { let _ = parse_message([0x4Eu8, 0x54u8, 0x4Cu8])?; false } catch {
+        NtlmError.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert r1
+
+    // 2. Bad signature
+    let bad_sig: [u8; 16] = [0x4Eu8, 0x54u8, 0x4Cu8, 0x4Du8, 0x53u8, 0x53u8, 0x50u8, 0x01u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r2: bool = { let _ = parse_message(bad_sig)?; false } catch {
+        NtlmError.InvalidSignature => true,
+        _ => ?,
+    }
+    assert r2
+
+    // 3. Unknown MessageType = 99
+    let bad_type: [u8; 16] = [0x4Eu8, 0x54u8, 0x4Cu8, 0x4Du8, 0x53u8, 0x53u8, 0x50u8, 0u8, 99u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r3: bool = { let _ = parse_message(bad_type)?; false } catch {
+        NtlmError.InvalidMessageType { found: 99u32 } => true,
+        _ => ?,
+    }
+    assert r3
+
+    // 4. FieldRef integer overflow (offset = 0xFFFFFFF0, len = 64)
+    let oob_neg: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut oob_neg[0u64..8u64], NTLMSSP_SIGNATURE)
+    std.bytes.store_u32_le_slice(mut oob_neg, 8u64, 1u32)
+    std.bytes.store_u32_le_slice(mut oob_neg, 12u64, FLAG_NEGOTIATE_OEM)
+    std.bytes.store_u16_le_slice(mut oob_neg, 16u64, 64u16)
+    std.bytes.store_u16_le_slice(mut oob_neg, 18u64, 64u16)
+    std.bytes.store_u32_le_slice(mut oob_neg, 20u64, 0xFFFF_FFF0u32)
+    let r4: bool = { let _ = NegotiateView.parse(oob_neg)?; false } catch {
+        NtlmError.FieldOutOfBounds { .. } => true,
+        _ => ?,
+    }
+    assert r4
+
+    // 5. FieldRef pointing inside header (offset = 4, len = 8)
+    std.bytes.store_u16_le_slice(mut oob_neg, 16u64, 8u16)
+    std.bytes.store_u32_le_slice(mut oob_neg, 20u64, 4u32)
+    let r5: bool = { let _ = NegotiateView.parse(oob_neg)?; false } catch {
+        NtlmError.FieldOutOfBounds { .. } => true,
+        _ => ?,
+    }
+    assert r5
+
+    // 6. Non-zero MsvAvEOL length rejected
+    let bad_eol: [u8; 6] = [0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    let r6: bool = { let _ = validate_target_info(bad_eol)?; false } catch {
+        NtlmError.InvalidAvPair { .. } => true,
+        _ => ?,
+    }
+    assert r6
+
+    // 7. Invalid NtlmV2Response RespType
+    let bad_v2: [u8; 48] = [0u8; 48]
+    bad_v2[16u64] = 2u8
+    bad_v2[17u64] = 1u8
+    let r7: bool = { let _ = NtlmV2ResponseView.parse(bad_v2)?; false } catch {
+        NtlmError.InvalidNtlmV2Response { reason: 2u8 } => true,
+        _ => ?,
+    }
+    assert r7
+
+    // 8. MsvAvFlags indicates MIC present, but Authenticate header only 72B (payload overlaps MIC slot)
+    let sc: [u8; 8] = [1u8; 8]
+    let cc: [u8; 8] = [2u8; 8]
+    let aw: AvPairWriter = AvPairWriter.new()
+    aw.add_flags(AV_FLAG_MIC_PRESENT)
+    let tinfo_mic: Vec<u8> = aw.finish()
+    let bad_mic_hdr: Vec<u8> = build_authenticate_ntlmv2(
+        sc,
+        tinfo_mic.view_of(),
+        "u",
+        "d",
+        "p",
+        "w",
+        NegotiateFlags.new(FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_NTLM | FLAG_NEGOTIATE_VERSION),
+        cc,
+        12345u64,
+        .Some(Version.default_v15()),
+        false,
+    )?
+    let r8: bool = { let _ = AuthenticateView.parse(bad_mic_hdr.view_of())?; false } catch {
+        NtlmError.InvalidMic { offset: 72u64 } => true,
+        _ => ?,
+    }
+    assert r8
+}
+
+test "all_32_negotiate_flags_and_av_id_roundtrip" {
+    let all_bits: u32 = FLAG_NEGOTIATE_UNICODE
+        | FLAG_NEGOTIATE_OEM
+        | FLAG_REQUEST_TARGET
+        | FLAG_RESERVED_R10
+        | FLAG_NEGOTIATE_SIGN
+        | FLAG_NEGOTIATE_SEAL
+        | FLAG_NEGOTIATE_DATAGRAM
+        | FLAG_NEGOTIATE_LM_KEY
+        | FLAG_RESERVED_R9
+        | FLAG_NEGOTIATE_NTLM
+        | FLAG_RESERVED_R8
+        | FLAG_ANONYMOUS
+        | FLAG_NEGOTIATE_OEM_DOMAIN_SUPPLIED
+        | FLAG_NEGOTIATE_OEM_WORKSTATION_SUPPLIED
+        | FLAG_RESERVED_R7
+        | FLAG_NEGOTIATE_ALWAYS_SIGN
+        | FLAG_TARGET_TYPE_DOMAIN
+        | FLAG_TARGET_TYPE_SERVER
+        | FLAG_RESERVED_R6
+        | FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY
+        | FLAG_NEGOTIATE_IDENTIFY
+        | FLAG_RESERVED_R5
+        | FLAG_REQUEST_NON_NT_SESSION_KEY
+        | FLAG_NEGOTIATE_TARGET_INFO
+        | FLAG_RESERVED_R4
+        | FLAG_NEGOTIATE_VERSION
+        | FLAG_RESERVED_R3
+        | FLAG_RESERVED_R2
+        | FLAG_RESERVED_R1
+        | FLAG_NEGOTIATE_128
+        | FLAG_NEGOTIATE_KEY_EXCH
+        | FLAG_NEGOTIATE_56
+    assert all_bits == 0xFFFF_FFFFu32
+    let f: NegotiateFlags = NegotiateFlags.new(all_bits)
+    assert f.is_unicode() && f.is_oem() && f.has_version() && f.has_target_info()
+    assert f.has_extended_session_security() && f.has_key_exch()
+    let cleared: NegotiateFlags = f.without(FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_56)
+    assert !cleared.is_unicode() && !cleared.has(FLAG_NEGOTIATE_56)
+
+    // All 11 standard AvIds + Unknown roundtrip
+    let id: u16 = 0u16
+    while id <= 12u16 {
+        assert AvId.from_u16(id).to_u16() == id
+        id += 1u16
+    }
+}
+
+test "empty_credentials_and_nt_hash_verification" {
+    let sc: [u8; 8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let cc: [u8; 8] = [0x44u8, 0x33u8, 0x22u8, 0x11u8, 0x88u8, 0x77u8, 0x66u8, 0x55u8]
+    let aw: AvPairWriter = AvPairWriter.new()
+    let empty_ti: Vec<u8> = aw.finish() // Just MsvAvEOL
+
+    let flags: NegotiateFlags = NegotiateFlags.new(
+        FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_NTLM | FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY,
+    )
+    // Empty password & empty domain (anonymous / local account pattern)
+    let auth: Vec<u8> = build_authenticate_ntlmv2(
+        sc,
+        empty_ti.view_of(),
+        "guest",
+        "",
+        "",
+        "LOCAL",
+        flags,
+        cc,
+        999_000u64,
+        .Some(Version.zero()),
+        true,
+    )?
+
+    // NTOWFv1("") == MD4("") == 31d6cfe0d16ae931b73c59d7e0c089c0
+    let empty_nt: [u8; 16] = ntowfv1("")?
+    assert ct_eq_16(empty_nt, md4(""))
+    let v: VerifiedNtlmV2 = verify_ntlmv2_authenticate_with_nt_hash(auth.view_of(), sc, empty_nt)?
+    assert v.timestamp == 999_000u64
+    assert slice_eq(v.client_challenge, cc)
+}
+
+test "av_pair_typed_length_errors_and_neither_unicode_nor_oem" {
+    let bad_flags: AvPairView = AvPairView { id: .MsvAvFlags, raw_id: AV_ID_FLAGS, value: [1u8, 2u8] }
+    let e1: bool = { let _ = bad_flags.as_flags()?; false } catch {
+        NtlmError.InvalidAvPairValueLength { av_id: 6u16, expected: 4u64, actual: 2u64 } => true,
+        _ => ?,
+    }
+    assert e1
+
+    let bad_ts: AvPairView = AvPairView { id: .MsvAvTimestamp, raw_id: AV_ID_TIMESTAMP, value: [0u8; 4] }
+    let e2: bool = { let _ = bad_ts.as_timestamp()?; false } catch {
+        NtlmError.InvalidAvPairValueLength { av_id: 7u16, expected: 8u64, actual: 4u64 } => true,
+        _ => ?,
+    }
+    assert e2
+
+    let bad_cb: AvPairView = AvPairView { id: .MsvAvChannelBindings, raw_id: AV_ID_CHANNEL_BINDINGS, value: [0u8; 8] }
+    let e3: bool = { let _ = bad_cb.as_channel_bindings()?; false } catch {
+        NtlmError.InvalidAvPairValueLength { av_id: 10u16, expected: 16u64, actual: 8u64 } => true,
+        _ => ?,
+    }
+    assert e3
+
+    let bad_sh: AvPairView = AvPairView { id: .MsvAvSingleHost, raw_id: AV_ID_SINGLE_HOST, value: [0u8; 16] }
+    let e4: bool = { let _ = bad_sh.as_single_host()?; false } catch {
+        NtlmError.InvalidAvPairValueLength { av_id: 8u16, expected: 48u64, actual: 16u64 } => true,
+        _ => ?,
+    }
+    assert e4
+
+    let out: [u8; 16] = [0u8; 16]
+    let e5: bool = { let _ = decode_ntlm_string_into(NegotiateFlags.empty(), "hi", mut out)?; false } catch {
+        NtlmError.NeitherUnicodeNorOem => true,
+        _ => ?,
+    }
+    assert e5
+}
+
+test "minimal_32b_challenge_and_oem_target_name" {
+    let raw: [u8; 36] = [0u8; 36]
+    let _ = std.slice.copy_bytes(mut raw[0u64..8u64], NTLMSSP_SIGNATURE)
+    std.bytes.store_u32_le_slice(mut raw, 8u64, MSG_TYPE_CHALLENGE)
+    FieldRef.new(4u16, 32u32).write_into(mut raw, 12u64)?
+    std.bytes.store_u32_le_slice(mut raw, 20u64, FLAG_NEGOTIATE_OEM | FLAG_REQUEST_TARGET | FLAG_NEGOTIATE_NTLM)
+    let sc: [u8; 8] = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8]
+    let _ = std.slice.copy_bytes(mut raw[24u64..32u64], sc)
+    let _ = std.slice.copy_bytes(mut raw[32u64..36u64], "HOST")
+
+    let cv: ChallengeView = ChallengeView.parse(raw)?
+    assert slice_eq(cv.server_challenge, sc)
+    assert cv.target_info.len() == 0u64
+    assert cv.version is .None
+    assert cv.timestamp()? is .None
+    let out: [u8; 16] = [0u8; 16]
+    let n: u64 = cv.decode_target_name_into(mut out)?
+    assert slice_eq(out[0u64..n], "HOST")
+}
+
+test "writer_buffer_too_small_guards" {
+    let tiny: [u8; 16] = [0u8; 16]
+    let e1: bool = {
+        let _ = build_negotiate_into(NegotiateFlags.new(FLAG_NEGOTIATE_OEM), "D", "W", .None, mut tiny)?
+        false
+    } catch {
+        NtlmError.BufferTooSmall { .. } => true,
+        _ => ?,
+    }
+    assert e1
+
+    let e2: bool = {
+        let _ = build_challenge_into(
+            NegotiateFlags.new(FLAG_NEGOTIATE_UNICODE),
+            "DOM",
+            [0u8; 8],
+            [0u8; 8],
+            [0u8; 4],
+            .None,
+            mut tiny,
+        )?
+        false
+    } catch {
+        NtlmError.BufferTooSmall { .. } => true,
+        _ => ?,
+    }
+    assert e2
+
+    let e3: bool = {
+        let _ = build_authenticate_ntlmv2_into(
+            [1u8; 8],
+            [0u8; 4],
+            "u",
+            "d",
+            "p",
+            "w",
+            NegotiateFlags.new(FLAG_NEGOTIATE_UNICODE),
+            [2u8; 8],
+            0u64,
+            .None,
+            false,
+            mut tiny,
+        )?
+        false
+    } catch {
+        NtlmError.BufferTooSmall { .. } => true,
+        _ => ?,
+    }
+    assert e3
+
+    let sw: SliceAvPairWriter = SliceAvPairWriter.new()
+    let e4: bool = {
+        sw.add_utf16_str(mut tiny, AV_ID_DNS_COMPUTER_NAME, "very-long-hostname.example.com")?
+        false
+    } catch {
+        NtlmError.BufferTooSmall { .. } => true,
+        _ => ?,
+    }
+    assert e4
+}

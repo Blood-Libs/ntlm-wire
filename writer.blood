@@ -1,0 +1,819 @@
+/// Deterministic MS-NLMP (NTLM v1/v2) builders, `AvPairWriter` / `SliceAvPairWriter`,
+/// and constant-time zero-allocation `verify_ntlmv2_authenticate`.
+///
+/// All builders are 100% deterministic — callers supply `client_challenge: [u8; 8]` and
+/// `timestamp: u64` (FILETIME) explicitly, preserving `caps: []` purity and freestanding
+/// `wasm32-unknown-unknown` compatibility.
+namespace ntlm_wire
+
+// ---------------------------------------------------------------------------
+// SliceAvPairWriter (Zero-Alloc) & AvPairWriter (Owned Vec<u8>)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `AV_PAIR` builder writing directly into a caller-provided `mut [u8]`.
+@derive(Copy, Eq, Show)
+pub struct SliceAvPairWriter {
+    pub written: u64
+}
+
+/// Initialize a zero-allocation `SliceAvPairWriter`.
+@inline(always)
+pub fn SliceAvPairWriter.new() -> SliceAvPairWriter {
+    SliceAvPairWriter { written: 0u64 }
+}
+
+/// Append a raw `(av_id, value)` pair into `out`.
+pub fn SliceAvPairWriter.add_raw(
+    mut w: SliceAvPairWriter,
+    mut out: [u8],
+    av_id: u16,
+    value: [u8],
+) -> () fails { NtlmError } {
+    let vlen_u16: u16 = check_u16_len(value.len())?
+    let need: u64 = checked_add_u64(w.written, 4u64 + value.len())?
+    if out.len() < need {
+        fail .BufferTooSmall { needed: need, available: out.len() }
+    }
+    std.bytes.store_u16_le_slice(mut out, w.written, av_id)
+    std.bytes.store_u16_le_slice(mut out, w.written + 2u64, vlen_u16)
+    if value.len() > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[w.written + 4u64..need], value)
+    }
+    w.written = need
+}
+
+/// Append a UTF-16LE encoded string `AV_PAIR` from valid UTF-8 `utf8` into `out` (`0` heap allocs).
+pub fn SliceAvPairWriter.add_utf16_str(
+    mut w: SliceAvPairWriter,
+    mut out: [u8],
+    av_id: u16,
+    utf8: [u8],
+) -> () fails { NtlmError } {
+    let vlen: u64 = utf16le_byte_len(utf8)?
+    let vlen_u16: u16 = check_u16_len(vlen)?
+    let need: u64 = checked_add_u64(w.written, 4u64 + vlen)?
+    if out.len() < need {
+        fail .BufferTooSmall { needed: need, available: out.len() }
+    }
+    std.bytes.store_u16_le_slice(mut out, w.written, av_id)
+    std.bytes.store_u16_le_slice(mut out, w.written + 2u64, vlen_u16)
+    let _ = utf16le_from_utf8_into(utf8, mut out[w.written + 4u64..need])?
+    w.written = need
+}
+
+/// Append `MsvAvFlags` (`u32` LE) into `out`.
+pub fn SliceAvPairWriter.add_flags(
+    mut w: SliceAvPairWriter,
+    mut out: [u8],
+    flags: u32,
+) -> () fails { NtlmError } {
+    let tmp: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut tmp, 0u64, flags)
+    w.add_raw(mut out, AV_ID_FLAGS, tmp)?
+}
+
+/// Append `MsvAvTimestamp` (`u64` LE Windows FILETIME) into `out`.
+pub fn SliceAvPairWriter.add_timestamp(
+    mut w: SliceAvPairWriter,
+    mut out: [u8],
+    filetime: u64,
+) -> () fails { NtlmError } {
+    let tmp: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut tmp, 0u64, filetime)
+    w.add_raw(mut out, AV_ID_TIMESTAMP, tmp)?
+}
+
+/// Append `MsvAvChannelBindings` (16-byte hash) into `out`.
+pub fn SliceAvPairWriter.add_channel_bindings(
+    mut w: SliceAvPairWriter,
+    mut out: [u8],
+    hash16: [u8; 16],
+) -> () fails { NtlmError } {
+    w.add_raw(mut out, AV_ID_CHANNEL_BINDINGS, hash16)?
+}
+
+/// Append `MsvAvSingleHost` (48-byte `Single_Host_Data`) into `out`.
+pub fn SliceAvPairWriter.add_single_host(
+    mut w: SliceAvPairWriter,
+    mut out: [u8],
+    custom_data: [u8; 8],
+    machine_id: [u8; 32],
+) -> () fails { NtlmError } {
+    let tmp: [u8; 48] = [0u8; 48]
+    std.bytes.store_u32_le_slice(mut tmp, 0u64, 48u32)
+    std.bytes.store_u32_le_slice(mut tmp, 4u64, 0u32)
+    let _ = std.slice.copy_bytes(mut tmp[8u64..16u64], custom_data)
+    let _ = std.slice.copy_bytes(mut tmp[16u64..48u64], machine_id)
+    w.add_raw(mut out, AV_ID_SINGLE_HOST, tmp)?
+}
+
+/// Append terminating `MsvAvEOL` (`0x0000, 0x0000`) and return total bytes written.
+pub fn SliceAvPairWriter.finish(mut w: SliceAvPairWriter, mut out: [u8]) -> u64 fails { NtlmError } {
+    let need: u64 = checked_add_u64(w.written, 4u64)?
+    if out.len() < need {
+        fail .BufferTooSmall { needed: need, available: out.len() }
+    }
+    std.bytes.store_u16_le_slice(mut out, w.written, AV_ID_EOL)
+    std.bytes.store_u16_le_slice(mut out, w.written + 2u64, 0u16)
+    w.written = need
+    need
+}
+
+/// Convenience growable `AV_PAIR` builder backed by `std.bytes.Bytes`.
+pub struct AvPairWriter {
+    priv buf: std.bytes.Bytes
+}
+
+/// Create a new growable `AvPairWriter`.
+pub fn AvPairWriter.new() -> AvPairWriter {
+    AvPairWriter { buf: std.bytes.Bytes.new() }
+}
+
+/// Append a raw `(av_id, value)` pair.
+pub fn AvPairWriter.add_raw(mut w: AvPairWriter, av_id: u16, value: [u8]) -> () fails { NtlmError } {
+    let vlen_u16: u16 = check_u16_len(value.len())?
+    w.buf.push_u16_le(av_id)
+    w.buf.push_u16_le(vlen_u16)
+    w.buf.push_bytes(value)
+}
+
+/// Append a UTF-16LE string `AV_PAIR` encoded from valid UTF-8 `utf8`.
+pub fn AvPairWriter.add_utf16_str(mut w: AvPairWriter, av_id: u16, utf8: [u8]) -> () fails { NtlmError } {
+    let vlen: u64 = utf16le_byte_len(utf8)?
+    let vlen_u16: u16 = check_u16_len(vlen)?
+    w.buf.push_u16_le(av_id)
+    w.buf.push_u16_le(vlen_u16)
+    if vlen == 0u64 {
+        return
+    }
+    let start: u64 = w.buf.len()
+    let i: u64 = 0u64
+    while i < vlen {
+        w.buf.push_byte(0u8)
+        i += 1u64
+    }
+    let dst: [u8] = w.buf.slice_mut(start, start + vlen)
+    let _ = utf16le_from_utf8_into(utf8, mut dst)?
+}
+
+pub fn AvPairWriter.add_nb_computer_name(mut w: AvPairWriter, utf8: [u8]) -> () fails { NtlmError } {
+    w.add_utf16_str(AV_ID_NB_COMPUTER_NAME, utf8)?
+}
+
+pub fn AvPairWriter.add_nb_domain_name(mut w: AvPairWriter, utf8: [u8]) -> () fails { NtlmError } {
+    w.add_utf16_str(AV_ID_NB_DOMAIN_NAME, utf8)?
+}
+
+pub fn AvPairWriter.add_dns_computer_name(mut w: AvPairWriter, utf8: [u8]) -> () fails { NtlmError } {
+    w.add_utf16_str(AV_ID_DNS_COMPUTER_NAME, utf8)?
+}
+
+pub fn AvPairWriter.add_dns_domain_name(mut w: AvPairWriter, utf8: [u8]) -> () fails { NtlmError } {
+    w.add_utf16_str(AV_ID_DNS_DOMAIN_NAME, utf8)?
+}
+
+pub fn AvPairWriter.add_dns_tree_name(mut w: AvPairWriter, utf8: [u8]) -> () fails { NtlmError } {
+    w.add_utf16_str(AV_ID_DNS_TREE_NAME, utf8)?
+}
+
+pub fn AvPairWriter.add_target_name(mut w: AvPairWriter, utf8: [u8]) -> () fails { NtlmError } {
+    w.add_utf16_str(AV_ID_TARGET_NAME, utf8)?
+}
+
+pub fn AvPairWriter.add_flags(mut w: AvPairWriter, flags: u32) {
+    w.buf.push_u16_le(AV_ID_FLAGS)
+    w.buf.push_u16_le(4u16)
+    w.buf.push_u32_le(flags)
+}
+
+pub fn AvPairWriter.add_timestamp(mut w: AvPairWriter, filetime: u64) {
+    w.buf.push_u16_le(AV_ID_TIMESTAMP)
+    w.buf.push_u16_le(8u16)
+    w.buf.push_u64_le(filetime)
+}
+
+pub fn AvPairWriter.add_channel_bindings(mut w: AvPairWriter, hash16: [u8; 16]) -> () fails { NtlmError } {
+    w.add_raw(AV_ID_CHANNEL_BINDINGS, hash16)?
+}
+
+pub fn AvPairWriter.add_single_host(
+    mut w: AvPairWriter,
+    custom_data: [u8; 8],
+    machine_id: [u8; 32],
+) {
+    w.buf.push_u16_le(AV_ID_SINGLE_HOST)
+    w.buf.push_u16_le(48u16)
+    w.buf.push_u32_le(48u32)
+    w.buf.push_u32_le(0u32)
+    w.buf.push_bytes(custom_data)
+    w.buf.push_bytes(machine_id)
+}
+
+/// Append `MsvAvEOL` (`0x0000, 0x0000`) and return the serialized `TargetInfo` bytes.
+pub fn AvPairWriter.finish(move w: AvPairWriter) -> Vec<u8> {
+    w.buf.push_u16_le(AV_ID_EOL)
+    w.buf.push_u16_le(0u16)
+    w.buf.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Internal String Wire Encoding Helper
+// ---------------------------------------------------------------------------
+
+priv fn encoded_ntlm_str_len(flags: NegotiateFlags, utf8: [u8]) -> u64 fails { NtlmError } {
+    if flags.is_unicode() {
+        utf16le_byte_len(utf8)?
+    } else if flags.is_oem() {
+        validate_utf8(utf8)?
+        utf8.len()
+    } else {
+        fail .NeitherUnicodeNorOem
+    }
+}
+
+priv fn write_ntlm_str_into(flags: NegotiateFlags, utf8: [u8], mut dst: [u8]) -> u64 fails { NtlmError } {
+    if flags.is_unicode() {
+        utf16le_from_utf8_into(utf8, mut dst)?
+    } else if flags.is_oem() {
+        let n: u64 = utf8.len()
+        if dst.len() < n {
+            fail .BufferTooSmall { needed: n, available: dst.len() }
+        }
+        if n > 0u64 {
+            let _ = std.slice.copy_bytes(mut dst[0u64..n], utf8)
+        }
+        n
+    } else {
+        fail .NeitherUnicodeNorOem
+    }
+}
+
+priv fn make_zero_bytes(len: u64) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        b.push_byte(0u8)
+        i += 1u64
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Type 1 Builder: build_negotiate_into / build_negotiate
+// ---------------------------------------------------------------------------
+
+/// Build an MS-NLMP Type 1 `NEGOTIATE_MESSAGE` directly into `out` with zero heap allocations.
+///
+/// Per MS-NLMP §2.2.1.1, `domain_oem` and `workstation_oem` are always OEM-encoded bytes.
+/// Returns the number of bytes written.
+pub fn build_negotiate_into(
+    flags: NegotiateFlags,
+    domain_oem: [u8],
+    workstation_oem: [u8],
+    version: Option<Version>,
+    mut out: [u8],
+) -> u64 fails { NtlmError } {
+    let dlen: u16 = check_u16_len(domain_oem.len())?
+    let wlen: u16 = check_u16_len(workstation_oem.len())?
+
+    let hdr_len: u64 = match version {
+        .Some(_) => 40u64,
+        .None => 32u64,
+    }
+    let total: u64 = checked_add_u64(hdr_len, domain_oem.len() + workstation_oem.len())?
+    if out.len() < total {
+        fail .BufferTooSmall { needed: total, available: out.len() }
+    }
+
+    let _ = std.slice.copy_bytes(mut out[0u64..8u64], NTLMSSP_SIGNATURE)
+    std.bytes.store_u32_le_slice(mut out, 8u64, MSG_TYPE_NEGOTIATE)
+    std.bytes.store_u32_le_slice(mut out, 12u64, flags.raw)
+
+    let dom_off: u32 = hdr_len.to_u32()
+    let ws_off: u32 = (hdr_len + domain_oem.len()).to_u32()
+    FieldRef.new(dlen, dom_off).write_into(mut out, 16u64)?
+    FieldRef.new(wlen, ws_off).write_into(mut out, 24u64)?
+
+    if version is .Some(v) {
+        v.write_into(mut out, 32u64)?
+    }
+    if domain_oem.len() > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[hdr_len..hdr_len + domain_oem.len()], domain_oem)
+    }
+    if workstation_oem.len() > 0u64 {
+        let start: u64 = hdr_len + domain_oem.len()
+        let _ = std.slice.copy_bytes(mut out[start..total], workstation_oem)
+    }
+    total
+}
+
+/// Build an MS-NLMP Type 1 `NEGOTIATE_MESSAGE` returning an owned `Vec<u8>`.
+pub fn build_negotiate(
+    flags: NegotiateFlags,
+    domain_oem: [u8],
+    workstation_oem: [u8],
+    version: Option<Version>,
+) -> Vec<u8> fails { NtlmError } {
+    let hdr_len: u64 = if version is .Some(_) { 40u64 } else { 32u64 }
+    let total: u64 = checked_add_u64(hdr_len, domain_oem.len() + workstation_oem.len())?
+    let out: std.bytes.Bytes = make_zero_bytes(total)
+    let dst: [u8] = out.slice_mut(0u64, total)
+    let _ = build_negotiate_into(flags, domain_oem, workstation_oem, version, mut dst)?
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Type 2 Builder: build_challenge_into / build_challenge
+// ---------------------------------------------------------------------------
+
+/// Build an MS-NLMP Type 2 `CHALLENGE_MESSAGE` directly into `out` with zero heap allocations.
+pub fn build_challenge_into(
+    flags: NegotiateFlags,
+    target_name_utf8: [u8],
+    server_challenge: [u8; 8],
+    reserved: [u8; 8],
+    target_info: [u8],
+    version: Option<Version>,
+    mut out: [u8],
+) -> u64 fails { NtlmError } {
+    let tname_len: u64 = encoded_ntlm_str_len(flags, target_name_utf8)?
+    let tname_u16: u16 = check_u16_len(tname_len)?
+    let tinfo_u16: u16 = check_u16_len(target_info.len())?
+
+    let hdr_len: u64 = match version {
+        .Some(_) => 56u64,
+        .None => 48u64,
+    }
+    let payload_len: u64 = checked_add_u64(tname_len, target_info.len())?
+    let total: u64 = checked_add_u64(hdr_len, payload_len)?
+    if out.len() < total {
+        fail .BufferTooSmall { needed: total, available: out.len() }
+    }
+
+    let _ = std.slice.copy_bytes(mut out[0u64..8u64], NTLMSSP_SIGNATURE)
+    std.bytes.store_u32_le_slice(mut out, 8u64, MSG_TYPE_CHALLENGE)
+
+    let tname_off: u32 = hdr_len.to_u32()
+    let tinfo_off: u32 = (hdr_len + tname_len).to_u32()
+    FieldRef.new(tname_u16, tname_off).write_into(mut out, 12u64)?
+    std.bytes.store_u32_le_slice(mut out, 20u64, flags.raw)
+    let _ = std.slice.copy_bytes(mut out[24u64..32u64], server_challenge)
+    let _ = std.slice.copy_bytes(mut out[32u64..40u64], reserved)
+    FieldRef.new(tinfo_u16, tinfo_off).write_into(mut out, 40u64)?
+
+    if version is .Some(v) {
+        v.write_into(mut out, 48u64)?
+    }
+    if tname_len > 0u64 {
+        let _ = write_ntlm_str_into(flags, target_name_utf8, mut out[hdr_len..hdr_len + tname_len])?
+    }
+    if target_info.len() > 0u64 {
+        let start: u64 = hdr_len + tname_len
+        let _ = std.slice.copy_bytes(mut out[start..total], target_info)
+    }
+    total
+}
+
+/// Build an MS-NLMP Type 2 `CHALLENGE_MESSAGE` returning an owned `Vec<u8>`.
+pub fn build_challenge(
+    flags: NegotiateFlags,
+    target_name_utf8: [u8],
+    server_challenge: [u8; 8],
+    reserved: [u8; 8],
+    target_info: [u8],
+    version: Option<Version>,
+) -> Vec<u8> fails { NtlmError } {
+    let tname_len: u64 = encoded_ntlm_str_len(flags, target_name_utf8)?
+    let hdr_len: u64 = if version is .Some(_) { 56u64 } else { 48u64 }
+    let total: u64 = checked_add_u64(hdr_len, checked_add_u64(tname_len, target_info.len())?)?
+    let out: std.bytes.Bytes = make_zero_bytes(total)
+    let dst: [u8] = out.slice_mut(0u64, total)
+    let _ = build_challenge_into(
+        flags,
+        target_name_utf8,
+        server_challenge,
+        reserved,
+        target_info,
+        version,
+        mut dst,
+    )?
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Type 3 Builder (Deterministic NTLMv2): build_authenticate_ntlmv2[_into]
+// ---------------------------------------------------------------------------
+
+/// Result of deterministic `build_authenticate_ntlmv2_into`.
+@derive(Eq, Show)
+pub struct AuthenticateBuildResult {
+    /// Total wire bytes written into `out`.
+    pub written: u64
+    /// Cryptographic secrets computed for this NTLMv2 session.
+    pub secrets: NtlmV2Secrets
+}
+
+/// Result of deterministic `build_authenticate_ntlmv2_with_mic_into`.
+@derive(Eq, Show)
+pub struct AuthenticateMicBuildResult {
+    /// Total wire bytes written into `out`.
+    pub written: u64
+    /// Cryptographic secrets computed for this NTLMv2 session.
+    pub secrets: NtlmV2Secrets
+    /// 16-byte MIC written at offset `72..88`.
+    pub mic: [u8; 16]
+}
+
+/// Internal deterministic NTLMv2 Type 3 serializer shared by plain and MIC variants (`0` heap allocs).
+priv fn build_authenticate_ntlmv2_core(
+    server_challenge: [u8; 8],
+    target_info: [u8],
+    user_utf8: [u8],
+    domain_utf8: [u8],
+    password_utf8: [u8],
+    workstation_utf8: [u8],
+    flags: NegotiateFlags,
+    client_challenge: [u8; 8],
+    timestamp: u64,
+    version: Option<Version>,
+    include_session_base_key: bool,
+    reserve_mic: bool,
+    mut out: [u8],
+) -> AuthenticateBuildResult fails { NtlmError } {
+    let secrets: NtlmV2Secrets = compute_ntlmv2_secrets(
+        password_utf8,
+        user_utf8,
+        domain_utf8,
+        server_challenge,
+        target_info,
+        timestamp,
+        client_challenge,
+    )?
+
+    let dom_len: u64 = encoded_ntlm_str_len(flags, domain_utf8)?
+    let user_len: u64 = encoded_ntlm_str_len(flags, user_utf8)?
+    let ws_len: u64 = encoded_ntlm_str_len(flags, workstation_utf8)?
+    let lm_len: u64 = 24u64
+    // NtChallengeResponse = 16 (NTProofStr) + 28 (header) + target_info.len() + 4 (Z(4))
+    let nt_len: u64 = checked_add_u64(48u64, target_info.len())?
+    let sk_len: u64 = if include_session_base_key { 16u64 } else { 0u64 }
+
+    let lm_u16: u16 = check_u16_len(lm_len)?
+    let nt_u16: u16 = check_u16_len(nt_len)?
+    let dom_u16: u16 = check_u16_len(dom_len)?
+    let user_u16: u16 = check_u16_len(user_len)?
+    let ws_u16: u16 = check_u16_len(ws_len)?
+    let sk_u16: u16 = check_u16_len(sk_len)?
+
+    let hdr_len: u64 = if reserve_mic {
+        88u64
+    } else if version is .Some(_) {
+        72u64
+    } else {
+        64u64
+    }
+
+    let p1: u64 = checked_add_u64(hdr_len, lm_len)?
+    let p2: u64 = checked_add_u64(p1, nt_len)?
+    let p3: u64 = checked_add_u64(p2, dom_len)?
+    let p4: u64 = checked_add_u64(p3, user_len)?
+    let p5: u64 = checked_add_u64(p4, ws_len)?
+    let total: u64 = checked_add_u64(p5, sk_len)?
+    if out.len() < total {
+        fail .BufferTooSmall { needed: total, available: out.len() }
+    }
+
+    // Header
+    let _ = std.slice.copy_bytes(mut out[0u64..8u64], NTLMSSP_SIGNATURE)
+    std.bytes.store_u32_le_slice(mut out, 8u64, MSG_TYPE_AUTHENTICATE)
+    FieldRef.new(lm_u16, hdr_len.to_u32()).write_into(mut out, 12u64)?
+    FieldRef.new(nt_u16, p1.to_u32()).write_into(mut out, 20u64)?
+    FieldRef.new(dom_u16, p2.to_u32()).write_into(mut out, 28u64)?
+    FieldRef.new(user_u16, p3.to_u32()).write_into(mut out, 36u64)?
+    FieldRef.new(ws_u16, p4.to_u32()).write_into(mut out, 44u64)?
+    FieldRef.new(sk_u16, p5.to_u32()).write_into(mut out, 52u64)?
+    std.bytes.store_u32_le_slice(mut out, 60u64, flags.raw)
+
+    if hdr_len >= 72u64 {
+        let ver: Version = version ?? Version.zero()
+        ver.write_into(mut out, 64u64)?
+    }
+    if reserve_mic {
+        let _ = std.slice.copy_bytes(mut out[72u64..88u64], [0u8; 16])
+    }
+
+    // Payload: LMv2Response (24B)
+    let _ = std.slice.copy_bytes(mut out[hdr_len..p1], secrets.lm_response)
+
+    // Payload: NtChallengeResponse (NTProofStr + temp)
+    let _ = std.slice.copy_bytes(mut out[p1..p1 + 16u64], secrets.nt_proof_str)
+    out[p1 + 16u64] = 0x01u8
+    out[p1 + 17u64] = 0x01u8
+    out[p1 + 18u64] = 0u8
+    out[p1 + 19u64] = 0u8
+    std.bytes.store_u32_le_slice(mut out, p1 + 20u64, 0u32)
+    std.bytes.store_u64_le_slice(mut out, p1 + 24u64, timestamp)
+    let _ = std.slice.copy_bytes(mut out[p1 + 32u64..p1 + 40u64], client_challenge)
+    std.bytes.store_u32_le_slice(mut out, p1 + 40u64, 0u32)
+    if target_info.len() > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[p1 + 44u64..p1 + 44u64 + target_info.len()], target_info)
+    }
+    std.bytes.store_u32_le_slice(mut out, p1 + 44u64 + target_info.len(), 0u32)
+
+    // Payload: Domain, User, Workstation, SessionKey
+    if dom_len > 0u64 {
+        let _ = write_ntlm_str_into(flags, domain_utf8, mut out[p2..p3])?
+    }
+    if user_len > 0u64 {
+        let _ = write_ntlm_str_into(flags, user_utf8, mut out[p3..p4])?
+    }
+    if ws_len > 0u64 {
+        let _ = write_ntlm_str_into(flags, workstation_utf8, mut out[p4..p5])?
+    }
+    if include_session_base_key {
+        let _ = std.slice.copy_bytes(mut out[p5..total], secrets.session_base_key)
+    }
+
+    AuthenticateBuildResult { written: total, secrets }
+}
+
+/// Deterministically compute and serialize an NTLMv2 Type 3 `AUTHENTICATE_MESSAGE` into `out`
+/// with zero heap allocations.
+///
+/// Passing `version = .Some(Version.zero())` and `include_session_base_key = true` produces
+/// wire bytes bit-for-bit identical to `ntlmclient::ChallengeResponse::to_message(...).to_bytes()`.
+pub fn build_authenticate_ntlmv2_into(
+    server_challenge: [u8; 8],
+    target_info: [u8],
+    user_utf8: [u8],
+    domain_utf8: [u8],
+    password_utf8: [u8],
+    workstation_utf8: [u8],
+    flags: NegotiateFlags,
+    client_challenge: [u8; 8],
+    timestamp: u64,
+    version: Option<Version>,
+    include_session_base_key: bool,
+    mut out: [u8],
+) -> AuthenticateBuildResult fails { NtlmError } {
+    build_authenticate_ntlmv2_core(
+        server_challenge,
+        target_info,
+        user_utf8,
+        domain_utf8,
+        password_utf8,
+        workstation_utf8,
+        flags,
+        client_challenge,
+        timestamp,
+        version,
+        include_session_base_key,
+        false,
+        mut out,
+    )?
+}
+
+/// Deterministically build an NTLMv2 Type 3 `AUTHENTICATE_MESSAGE`, returning an owned `Vec<u8>`.
+pub fn build_authenticate_ntlmv2(
+    server_challenge: [u8; 8],
+    target_info: [u8],
+    user_utf8: [u8],
+    domain_utf8: [u8],
+    password_utf8: [u8],
+    workstation_utf8: [u8],
+    flags: NegotiateFlags,
+    client_challenge: [u8; 8],
+    timestamp: u64,
+    version: Option<Version>,
+    include_session_base_key: bool,
+) -> Vec<u8> fails { NtlmError } {
+    let dom_len: u64 = encoded_ntlm_str_len(flags, domain_utf8)?
+    let user_len: u64 = encoded_ntlm_str_len(flags, user_utf8)?
+    let ws_len: u64 = encoded_ntlm_str_len(flags, workstation_utf8)?
+    let hdr_len: u64 = if version is .Some(_) { 72u64 } else { 64u64 }
+    let sk_len: u64 = if include_session_base_key { 16u64 } else { 0u64 }
+    let total: u64 = checked_add_u64(
+        hdr_len,
+        checked_add_u64(72u64 + target_info.len(), dom_len + user_len + ws_len + sk_len)?,
+    )?
+    let out: std.bytes.Bytes = make_zero_bytes(total)
+    let dst: [u8] = out.slice_mut(0u64, total)
+    let _ = build_authenticate_ntlmv2_into(
+        server_challenge,
+        target_info,
+        user_utf8,
+        domain_utf8,
+        password_utf8,
+        workstation_utf8,
+        flags,
+        client_challenge,
+        timestamp,
+        version,
+        include_session_base_key,
+        mut dst,
+    )?
+    out.into_vec()
+}
+
+/// Deterministically build an NTLMv2 Type 3 `AUTHENTICATE_MESSAGE` with a 16-byte MS-NLMP §3.1.5.1.2
+/// MIC at offset `72..88` directly into `out` (`0` heap allocations).
+///
+/// Callers should include `MsvAvFlags` with `AV_FLAG_MIC_PRESENT` (`0x00000002`) inside `target_info`
+/// so receivers detect and verify the MIC per MS-NLMP §2.2.1.3.
+pub fn build_authenticate_ntlmv2_with_mic_into(
+    negotiate_msg: [u8],
+    challenge_msg: [u8],
+    server_challenge: [u8; 8],
+    target_info: [u8],
+    user_utf8: [u8],
+    domain_utf8: [u8],
+    password_utf8: [u8],
+    workstation_utf8: [u8],
+    flags: NegotiateFlags,
+    client_challenge: [u8; 8],
+    timestamp: u64,
+    version: Option<Version>,
+    include_session_base_key: bool,
+    mut out: [u8],
+) -> AuthenticateMicBuildResult fails { NtlmError } {
+    let res: AuthenticateBuildResult = build_authenticate_ntlmv2_core(
+        server_challenge,
+        target_info,
+        user_utf8,
+        domain_utf8,
+        password_utf8,
+        workstation_utf8,
+        flags,
+        client_challenge,
+        timestamp,
+        version,
+        include_session_base_key,
+        true,
+        mut out,
+    )?
+    let mic: [u8; 16] = compute_mic(
+        res.secrets.session_base_key,
+        negotiate_msg,
+        challenge_msg,
+        out[0u64..res.written],
+        72u64,
+    )?
+    let _ = std.slice.copy_bytes(mut out[72u64..88u64], mic)
+    AuthenticateMicBuildResult {
+        written: res.written,
+        secrets: res.secrets,
+        mic,
+    }
+}
+
+/// Deterministically build an NTLMv2 Type 3 `AUTHENTICATE_MESSAGE` with a 16-byte MIC, returning `Vec<u8>`.
+pub fn build_authenticate_ntlmv2_with_mic(
+    negotiate_msg: [u8],
+    challenge_msg: [u8],
+    server_challenge: [u8; 8],
+    target_info: [u8],
+    user_utf8: [u8],
+    domain_utf8: [u8],
+    password_utf8: [u8],
+    workstation_utf8: [u8],
+    flags: NegotiateFlags,
+    client_challenge: [u8; 8],
+    timestamp: u64,
+    version: Option<Version>,
+    include_session_base_key: bool,
+) -> Vec<u8> fails { NtlmError } {
+    let dom_len: u64 = encoded_ntlm_str_len(flags, domain_utf8)?
+    let user_len: u64 = encoded_ntlm_str_len(flags, user_utf8)?
+    let ws_len: u64 = encoded_ntlm_str_len(flags, workstation_utf8)?
+    let sk_len: u64 = if include_session_base_key { 16u64 } else { 0u64 }
+    let total: u64 = checked_add_u64(
+        88u64,
+        checked_add_u64(72u64 + target_info.len(), dom_len + user_len + ws_len + sk_len)?,
+    )?
+    let out: std.bytes.Bytes = make_zero_bytes(total)
+    let dst: [u8] = out.slice_mut(0u64, total)
+    let _ = build_authenticate_ntlmv2_with_mic_into(
+        negotiate_msg,
+        challenge_msg,
+        server_challenge,
+        target_info,
+        user_utf8,
+        domain_utf8,
+        password_utf8,
+        workstation_utf8,
+        flags,
+        client_challenge,
+        timestamp,
+        version,
+        include_session_base_key,
+        mut dst,
+    )?
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Constant-Time Zero-Alloc NTLMv2 Verifier
+// ---------------------------------------------------------------------------
+
+/// Cryptographically verified NTLMv2 session details returned by `verify_ntlmv2_authenticate`.
+@derive(Copy, Eq, Show)
+pub struct VerifiedNtlmV2 {
+    pub response_key_nt: [u8; 16]
+    pub nt_proof_str: [u8; 16]
+    pub session_base_key: [u8; 16]
+    pub timestamp: u64
+    pub client_challenge: [u8; 8]
+}
+
+/// Verify an NTLMv2 Type 3 `AUTHENTICATE_MESSAGE` against a precomputed 16-byte NT hash
+/// (`NTOWFv1(password)`) using constant-time `ct_eq_16` with zero heap allocations.
+pub fn verify_ntlmv2_authenticate_with_nt_hash(
+    auth_msg: [u8],
+    server_challenge: [u8; 8],
+    nt_hash: [u8; 16],
+) -> VerifiedNtlmV2 fails { NtlmError } {
+    let auth: AuthenticateView = AuthenticateView.parse(auth_msg)?
+    let v2: NtlmV2ResponseView = auth.ntlmv2_response()?
+
+    if !auth.flags.is_unicode() && !auth.flags.is_oem() {
+        fail .NeitherUnicodeNorOem
+    }
+    let rk: [u8; 16] = ntowfv2_from_wire(
+        nt_hash,
+        auth.user_name,
+        auth.domain_name,
+        auth.flags.is_unicode(),
+    )?
+
+    let expected_proof: [u8; 16] = ntlmv2_nt_proof_str(
+        rk,
+        server_challenge,
+        v2.client_challenge_blob,
+    )
+    if !ct_eq_16(expected_proof, v2.nt_proof_str) {
+        fail .AuthenticationFailed
+    }
+
+    // Verify LMv2Response when present and non-zero (MS-NLMP §3.3.2 allows 24 zero bytes
+    // when MsvAvTimestamp is present).
+    if auth.lm_challenge_response.len() == 24u64 && !is_all_zero(auth.lm_challenge_response) {
+        let lm_client_chall: [u8; 8] = load_array_8(auth.lm_challenge_response, 16u64)
+        let expected_lm: [u8; 24] = ntlmv2_lm_response(rk, server_challenge, lm_client_chall)
+        let wire_lm_mac: [u8; 16] = load_array_16(auth.lm_challenge_response, 0u64)
+        let exp_lm_mac: [u8; 16] = load_array_16(expected_lm, 0u64)
+        if !ct_eq_16(exp_lm_mac, wire_lm_mac) {
+            fail .AuthenticationFailed
+        }
+    }
+
+    let sbk: [u8; 16] = ntlmv2_session_base_key(rk, expected_proof)
+    VerifiedNtlmV2 {
+        response_key_nt: rk,
+        nt_proof_str: expected_proof,
+        session_base_key: sbk,
+        timestamp: v2.timestamp,
+        client_challenge: v2.client_challenge,
+    }
+}
+
+/// Verify an NTLMv2 Type 3 `AUTHENTICATE_MESSAGE` against a UTF-8 plaintext `password_utf8`
+/// using constant-time `ct_eq_16` with zero heap allocations.
+pub fn verify_ntlmv2_authenticate(
+    auth_msg: [u8],
+    server_challenge: [u8; 8],
+    password_utf8: [u8],
+) -> VerifiedNtlmV2 fails { NtlmError } {
+    let nt_hash: [u8; 16] = ntowfv1(password_utf8)?
+    verify_ntlmv2_authenticate_with_nt_hash(auth_msg, server_challenge, nt_hash)?
+}
+
+/// Verify an NTLMv2 Type 3 `AUTHENTICATE_MESSAGE` AND its 16-byte MIC (if `MsvAvFlags` sets
+/// `AV_FLAG_MIC_PRESENT`) over `(negotiate_msg, challenge_msg, auth_msg)` using constant-time
+/// `ct_eq_16` with zero heap allocations.
+pub fn verify_ntlmv2_authenticate_with_mic(
+    negotiate_msg: [u8],
+    challenge_msg: [u8],
+    auth_msg: [u8],
+    password_utf8: [u8],
+) -> VerifiedNtlmV2 fails { NtlmError } {
+    let chal: ChallengeView = ChallengeView.parse(challenge_msg)?
+    let verified: VerifiedNtlmV2 = verify_ntlmv2_authenticate(
+        auth_msg,
+        chal.server_challenge,
+        password_utf8,
+    )?
+    let auth: AuthenticateView = AuthenticateView.parse(auth_msg)?
+    if auth.mic is .Some(_) {
+        let ok: bool = verify_mic(
+            verified.session_base_key,
+            negotiate_msg,
+            challenge_msg,
+            auth_msg,
+            auth.mic_offset,
+        )?
+        if !ok {
+            fail .AuthenticationFailed
+        }
+    }
+    verified
+}

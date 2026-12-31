@@ -1,0 +1,485 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property round-trip
+/// tests, and zero-trap fuzzing suites for `ntlm_wire`.
+namespace ntlm_wire
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_parse_and_verify_session(
+    neg_wire: [u8],
+    chal_wire: [u8],
+    auth_wire: [u8],
+    password: [u8],
+) -> u64 fails { NtlmError } {
+    let acc: u64 = 0u64
+
+    // Type 1 Negotiate parse
+    let nv: NegotiateView = NegotiateView.parse(neg_wire)?
+    acc = acc + nv.flags.raw.to_u64() + nv.domain_name.len() + nv.workstation.len()
+
+    // Type 2 Challenge parse + TargetInfoIter walk
+    let cv: ChallengeView = ChallengeView.parse(chal_wire)?
+    acc = acc + cv.flags.raw.to_u64() + cv.server_challenge[0u64].to_u64()
+    let it: TargetInfoIter = cv.target_info_iter()
+    let tmp: [u8; 128] = [0u8; 128]
+    loop {
+        let .Some(av) = it.next()? else { break }
+        acc = acc + av.raw_id.to_u64() + av.value.len()
+        match av.id {
+            .MsvAvNbComputerName | .MsvAvNbDomainName | .MsvAvDnsComputerName | .MsvAvDnsDomainName => {
+                acc = acc + av.decode_utf8_into(mut tmp)?
+            },
+            .MsvAvTimestamp => acc = acc + av.as_timestamp()?,
+            .MsvAvFlags => acc = acc + av.as_flags()?.to_u64(),
+            _ => {},
+        }
+    }
+
+    // Type 3 Authenticate parse + NtlmV2ResponseView + TargetInfoIter
+    let auth: AuthenticateView = AuthenticateView.parse(auth_wire)?
+    let v2: NtlmV2ResponseView = auth.ntlmv2_response()?
+    acc = acc + auth.flags.raw.to_u64() + v2.timestamp + v2.nt_proof_str[0u64].to_u64()
+    let v2it: TargetInfoIter = v2.target_info_iter()
+    loop {
+        let .Some(av) = v2it.next()? else { break }
+        acc = acc + av.raw_id.to_u64()
+    }
+
+    // NTOWFv2 + full constant-time NTLMv2 + MIC verification
+    let ulen: u64 = auth.decode_user_into(mut tmp)?
+    let dlen: u64 = auth.decode_domain_into(mut tmp[64u64..128u64])?
+    let rk: [u8; 16] = ntowfv2(password, tmp[0u64..ulen], tmp[64u64..64u64 + dlen])?
+    let verified: VerifiedNtlmV2 = verify_ntlmv2_authenticate_with_mic(
+        neg_wire,
+        chal_wire,
+        auth_wire,
+        password,
+    )?
+    assert ct_eq_16(rk, verified.response_key_nt)
+    acc + verified.session_base_key[0u64].to_u64() + verified.nt_proof_str[15u64].to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_build_and_verify_handshake(
+    user: [u8],
+    domain: [u8],
+    password: [u8],
+    workstation: [u8],
+    server_chall: [u8; 8],
+    client_chall: [u8; 8],
+    timestamp: u64,
+) -> u64 fails { NtlmError } {
+    let ver: Version = Version.default_v15()
+    let neg_buf: [u8; 256] = [0u8; 256]
+    let neg_flags: NegotiateFlags = NegotiateFlags.new(
+        FLAG_NEGOTIATE_OEM
+            | FLAG_REQUEST_TARGET
+            | FLAG_NEGOTIATE_NTLM
+            | FLAG_NEGOTIATE_OEM_DOMAIN_SUPPLIED
+            | FLAG_NEGOTIATE_OEM_WORKSTATION_SUPPLIED
+            | FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | FLAG_NEGOTIATE_VERSION
+            | FLAG_NEGOTIATE_128
+            | FLAG_NEGOTIATE_56,
+    )
+    let neg_len: u64 = build_negotiate_into(neg_flags, domain, workstation, .Some(ver), mut neg_buf)?
+
+    let ti_buf: [u8; 256] = [0u8; 256]
+    let sw: SliceAvPairWriter = SliceAvPairWriter.new()
+    sw.add_utf16_str(mut ti_buf, AV_ID_NB_COMPUTER_NAME, "DC01")?
+    sw.add_utf16_str(mut ti_buf, AV_ID_NB_DOMAIN_NAME, domain)?
+    sw.add_utf16_str(mut ti_buf, AV_ID_DNS_COMPUTER_NAME, "dc01.corp.local")?
+    sw.add_flags(mut ti_buf, AV_FLAG_MIC_PRESENT)?
+    sw.add_timestamp(mut ti_buf, timestamp)?
+    let ti_len: u64 = sw.finish(mut ti_buf)?
+
+    let chal_buf: [u8; 512] = [0u8; 512]
+    let chal_flags: NegotiateFlags = NegotiateFlags.new(
+        FLAG_NEGOTIATE_UNICODE
+            | FLAG_REQUEST_TARGET
+            | FLAG_NEGOTIATE_NTLM
+            | FLAG_TARGET_TYPE_DOMAIN
+            | FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | FLAG_NEGOTIATE_TARGET_INFO
+            | FLAG_NEGOTIATE_VERSION
+            | FLAG_NEGOTIATE_128
+            | FLAG_NEGOTIATE_56,
+    )
+    let chal_len: u64 = build_challenge_into(
+        chal_flags,
+        domain,
+        server_chall,
+        [0u8; 8],
+        ti_buf[0u64..ti_len],
+        .Some(ver),
+        mut chal_buf,
+    )?
+
+    let auth_buf: [u8; 1024] = [0u8; 1024]
+    let built: AuthenticateMicBuildResult = build_authenticate_ntlmv2_with_mic_into(
+        neg_buf[0u64..neg_len],
+        chal_buf[0u64..chal_len],
+        server_chall,
+        ti_buf[0u64..ti_len],
+        user,
+        domain,
+        password,
+        workstation,
+        chal_flags,
+        client_chall,
+        timestamp,
+        .Some(ver),
+        true,
+        mut auth_buf,
+    )?
+
+    zero_alloc_parse_and_verify_session(
+        neg_buf[0u64..neg_len],
+        chal_buf[0u64..chal_len],
+        auth_buf[0u64..built.written],
+        password,
+    )?
+}
+
+test "budget_zero_alloc_full_ntlmv2_parse_build_crypto_verify" {
+    let sc: [u8; 8] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8]
+    let cc: [u8; 8] = [0xFEu8, 0xDCu8, 0xBAu8, 0x98u8, 0x76u8, 0x54u8, 0x32u8, 0x10u8]
+    let score: u64 = zero_alloc_build_and_verify_handshake(
+        "alice",
+        "CORP",
+        "S3cr3t!Pass",
+        "WS-ZERO-01",
+        sc,
+        cc,
+        133_850_000_000_000_000u64,
+    )?
+    assert score > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_utf16_and_ntowf_check(user: [u8], domain: [u8], pass: [u8]) -> u64 fails { NtlmError } {
+    let u16_buf: [u8; 128] = [0u8; 128]
+    let u8_buf: [u8; 128] = [0u8; 128]
+    let l1: u64 = utf16le_from_utf8_into(user, mut u16_buf)?
+    let l2: u64 = utf8_from_utf16le_into(u16_buf[0u64..l1], mut u8_buf)?
+    assert slice_eq(u8_buf[0u64..l2], user)
+    let lu: u64 = utf16le_upper_into(user, mut u16_buf)?
+    let nt1: [u8; 16] = ntowfv1(pass)?
+    let nt2: [u8; 16] = ntowfv2(pass, user, domain)?
+    l1 + l2 + lu + nt1[0u64].to_u64() + nt2[15u64].to_u64()
+}
+
+test "budget_zero_alloc_utf16le_and_ntowf" {
+    let v: u64 = zero_alloc_utf16_and_ntowf_check("UserName", "Domain", "Password")?
+    assert v > 0u64
+}
+
+test "prop_utf16le_utf8_roundtrip_unicode" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let u16_buf: [u8; 256] = [0u8; 256]
+    let u8_buf: [u8; 256] = [0u8; 256]
+    for _ in 0u64..20u64 {
+        let s: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        let count: u64 = 1u64 + t.pick(20u64)
+        let i: u64 = 0u64
+        while i < count {
+            let kind: u64 = t.pick(4u64)
+            if kind == 0u64 {
+                // ASCII
+                s.push((0x20u64 + t.pick(95u64)).to_u8())
+            } else if kind == 1u64 {
+                // 2-byte Latin-1 (U+00C0..U+00FF)
+                let cp: u32 = 0xC0u32 + t.pick(64u64).to_u32()
+                s.push((0xC0u32 | (cp >> 6u32)).to_u8())
+                s.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            } else if kind == 2u64 {
+                // 3-byte BMP (U+2000..U+20FF)
+                let cp: u32 = 0x2000u32 + t.pick(256u64).to_u32()
+                s.push((0xE0u32 | (cp >> 12u32)).to_u8())
+                s.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                s.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            } else {
+                // 4-byte astral (U+1F600..U+1F64F)
+                let cp: u32 = 0x1_F600u32 + t.pick(80u64).to_u32()
+                s.push((0xF0u32 | (cp >> 18u32)).to_u8())
+                s.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+                s.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                s.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            }
+            i += 1u64
+        }
+        let u16_len: u64 = utf16le_from_utf8_into(s.view_of(), mut u16_buf)?
+        assert u16_len == utf16le_byte_len(s.view_of())?
+        let u8_len: u64 = utf8_from_utf16le_into(u16_buf[0u64..u16_len], mut u8_buf)?
+        assert u8_len == utf8_byte_len_from_utf16le(u16_buf[0u64..u16_len])?
+        assert slice_eq(u8_buf[0u64..u8_len], s.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_ident(mut t: std.Tape, min_len: u64, span: u64) -> Vec<u8> {
+    let n: u64 = min_len + t.pick(span)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let pick: u64 = t.pick(62u64)
+        let ch: u8 = if pick < 26u64 {
+            (65u64 + pick).to_u8()
+        } else if pick < 52u64 {
+            (97u64 + (pick - 26u64)).to_u8()
+        } else {
+            (48u64 + (pick - 52u64)).to_u8()
+        }
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_bytes8(mut t: std.Tape) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[i] = t.pick(256u64).to_u8()
+        i += 1u64
+    }
+    out
+}
+
+test "prop_ntlmv2_session_roundtrip_and_zero_alloc_verify" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let user: Vec<u8> = draw_ident(mut t, 2u64, 12u64)
+        let domain: Vec<u8> = draw_ident(mut t, 2u64, 10u64)
+        let password: Vec<u8> = draw_ident(mut t, 4u64, 16u64)
+        let ws: Vec<u8> = draw_ident(mut t, 3u64, 10u64)
+        let sc: [u8; 8] = draw_bytes8(mut t)
+        let cc: [u8; 8] = draw_bytes8(mut t)
+        let ts: u64 = 133_000_000_000_000_000u64 + t.pick(1_000_000_000u64) * 10_000_000u64
+
+        let score: u64 = zero_alloc_build_and_verify_handshake(
+            user.view_of(),
+            domain.view_of(),
+            password.view_of(),
+            ws.view_of(),
+            sc,
+            cc,
+            ts,
+        )?
+        assert score > 0u64
+    }
+}
+
+test "prop_md4_md5_hmac_streaming_equals_single_shot" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let data: Vec<u8> = draw_bytes(mut t, 200u64)
+        let key: Vec<u8> = draw_bytes(mut t, 85u64)
+        let n: u64 = data.len()
+        let split1: u64 = if n > 0u64 { t.pick(n + 1u64) } else { 0u64 }
+        let split2: u64 = if n > split1 { split1 + t.pick(n - split1 + 1u64) } else { n }
+
+        let d4: [u8; 16] = md4(data.view_of())
+        let s4: Md4 = Md4.new()
+        s4.update(data.view_of()[0u64..split1])
+        s4.update(data.view_of()[split1..split2])
+        s4.update(data.view_of()[split2..n])
+        assert ct_eq_16(s4.finalize(), d4)
+
+        let d5: [u8; 16] = md5(data.view_of())
+        let s5: Md5 = Md5.new()
+        s5.update(data.view_of()[0u64..split1])
+        s5.update(data.view_of()[split1..split2])
+        s5.update(data.view_of()[split2..n])
+        assert ct_eq_16(s5.finalize(), d5)
+
+        let dm: [u8; 16] = hmac_md5(key.view_of(), data.view_of())
+        let sm: HmacMd5 = HmacMd5.new(key.view_of())
+        sm.update(data.view_of()[0u64..split1])
+        sm.update(data.view_of()[split1..split2])
+        sm.update(data.view_of()[split2..n])
+        assert ct_eq_16(sm.finalize(), dm)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzzing on Arbitrary and Mutated Wire Bytes
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fuzz_try_all(buf: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let tmp: [u8; 256] = [0u8; 256]
+
+    acc = acc + {
+        match parse_message(buf)? {
+            .Negotiate(nv) => nv.flags.raw.to_u64() + nv.domain_name.len() + nv.workstation.len(),
+            .Challenge(cv) => {
+                let s: u64 = cv.flags.raw.to_u64() + cv.target_name.len()
+                let it: TargetInfoIter = cv.target_info_iter()
+                loop {
+                    let .Some(av) = it.next()? else { break }
+                    s = s + av.raw_id.to_u64() + av.value.len()
+                }
+                s
+            },
+            .Authenticate(av) => {
+                let s: u64 = av.flags.raw.to_u64() + av.user_name.len() + av.nt_challenge_response.len()
+                let v2: NtlmV2ResponseView = av.ntlmv2_response()?
+                let it: TargetInfoIter = v2.target_info_iter()
+                loop {
+                    let .Some(p) = it.next()? else { break }
+                    s = s + p.raw_id.to_u64()
+                }
+                s
+            },
+        }
+    } catch {
+        NtlmError.Truncated { .. }
+        | NtlmError.InvalidSignature
+        | NtlmError.InvalidMessageType { .. }
+        | NtlmError.FieldOutOfBounds { .. }
+        | NtlmError.InvalidFieldMaxLen { .. }
+        | NtlmError.InvalidAvPair { .. }
+        | NtlmError.InvalidAvPairValueLength { .. }
+        | NtlmError.InvalidUtf8 { .. }
+        | NtlmError.InvalidUtf16 { .. }
+        | NtlmError.NeitherUnicodeNorOem
+        | NtlmError.InvalidNtlmV2Response { .. }
+        | NtlmError.InvalidMic { .. }
+        | NtlmError.AuthenticationFailed
+        | NtlmError.FieldTooLarge { .. }
+        | NtlmError.BufferTooSmall { .. }
+        | NtlmError.IntegerOverflow => 0u64,
+    }
+
+    acc = acc + {
+        let v: VerifiedNtlmV2 = verify_ntlmv2_authenticate(buf, [1u8; 8], "fuzzpass")?
+        v.timestamp
+    } catch {
+        NtlmError.Truncated { .. }
+        | NtlmError.InvalidSignature
+        | NtlmError.InvalidMessageType { .. }
+        | NtlmError.FieldOutOfBounds { .. }
+        | NtlmError.InvalidFieldMaxLen { .. }
+        | NtlmError.InvalidAvPair { .. }
+        | NtlmError.InvalidAvPairValueLength { .. }
+        | NtlmError.InvalidUtf8 { .. }
+        | NtlmError.InvalidUtf16 { .. }
+        | NtlmError.NeitherUnicodeNorOem
+        | NtlmError.InvalidNtlmV2Response { .. }
+        | NtlmError.InvalidMic { .. }
+        | NtlmError.AuthenticationFailed
+        | NtlmError.FieldTooLarge { .. }
+        | NtlmError.BufferTooSmall { .. }
+        | NtlmError.IntegerOverflow => 0u64,
+    }
+
+    acc = acc + {
+        utf8_from_utf16le_into(buf, mut tmp)?
+    } catch {
+        NtlmError.InvalidUtf16 { .. }
+        | NtlmError.BufferTooSmall { .. }
+        | NtlmError.Truncated { .. }
+        | NtlmError.InvalidSignature
+        | NtlmError.InvalidMessageType { .. }
+        | NtlmError.FieldOutOfBounds { .. }
+        | NtlmError.InvalidFieldMaxLen { .. }
+        | NtlmError.InvalidAvPair { .. }
+        | NtlmError.InvalidAvPairValueLength { .. }
+        | NtlmError.InvalidUtf8 { .. }
+        | NtlmError.NeitherUnicodeNorOem
+        | NtlmError.InvalidNtlmV2Response { .. }
+        | NtlmError.InvalidMic { .. }
+        | NtlmError.AuthenticationFailed
+        | NtlmError.FieldTooLarge { .. }
+        | NtlmError.IntegerOverflow => 0u64,
+    }
+
+    acc
+}
+
+test "fuzz_arbitrary_and_mutated_ntlm_messages_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ver: Version = Version.default_v15()
+    let sc: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+    let cc: [u8; 8] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x00u8, 0x11u8]
+    let flags: NegotiateFlags = NegotiateFlags.new(
+        FLAG_NEGOTIATE_UNICODE
+            | FLAG_REQUEST_TARGET
+            | FLAG_NEGOTIATE_NTLM
+            | FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | FLAG_NEGOTIATE_TARGET_INFO
+            | FLAG_NEGOTIATE_VERSION,
+    )
+    let aw: AvPairWriter = AvPairWriter.new()
+    aw.add_nb_domain_name("FUZZ")?
+    aw.add_flags(AV_FLAG_MIC_PRESENT)
+    aw.add_timestamp(133_800_000_000_000_000u64)
+    let ti: Vec<u8> = aw.finish()
+
+    let base_neg: Vec<u8> = build_negotiate(
+        NegotiateFlags.new(FLAG_NEGOTIATE_OEM | FLAG_NEGOTIATE_VERSION),
+        "FUZZ",
+        "WS01",
+        .Some(ver),
+    )?
+    let base_chal: Vec<u8> = build_challenge(flags, "FUZZ", sc, [0u8; 8], ti.view_of(), .Some(ver))?
+    let base_auth: Vec<u8> = build_authenticate_ntlmv2_with_mic(
+        base_neg.view_of(),
+        base_chal.view_of(),
+        sc,
+        ti.view_of(),
+        "user",
+        "FUZZ",
+        "pass",
+        "WS01",
+        flags,
+        cc,
+        133_800_000_000_000_000u64,
+        .Some(ver),
+        true,
+    )?
+
+    for _ in 0u64..40u64 {
+        let rand_raw: Vec<u8> = draw_bytes(mut t, 180u64)
+        let _ = fuzz_try_all(rand_raw.view_of())
+
+        // Mutate and truncate each of Type 1, Type 2, Type 3
+        let which: u64 = t.pick(3u64)
+        let m: Vec<u8> = if which == 0u64 {
+            base_neg.clone()
+        } else if which == 1u64 {
+            base_chal.clone()
+        } else {
+            base_auth.clone()
+        }
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = t.pick(m.len())
+            m[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let trunc_len: u64 = t.pick(m.len() + 1u64)
+        let _ = fuzz_try_all(m.view_of()[0u64..trunc_len])
+    }
+}

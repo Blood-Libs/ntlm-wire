@@ -1,0 +1,1289 @@
+/// Pure Blood, zero-allocation cryptographic primitives and UTF-16LE/UTF-8 transcoders
+/// for Microsoft MS-NLMP (NTLM v1/v2):
+/// - Constant-time equality (`ct_eq_16`, `ct_eq`)
+/// - Unrolled stack-streaming **MD4** (RFC 1320)
+/// - Unrolled stack-streaming **MD5** (RFC 1321)
+/// - Stack-streaming & single-shot **HMAC-MD5** (RFC 2104 / RFC 2202)
+/// - Zero-alloc UTF-8 <-> UTF-16LE transcoding & case folding (`utf16le_from_utf8_into`,
+///   `utf16le_upper_into`, `utf8_from_utf16le_into`)
+/// - MS-NLMP §3.3.2 **NTOWFv1**, **NTOWFv2**, **NTProofStr**, **LMv2Response**,
+///   **SessionBaseKey**, and **MIC** computation/verification.
+///
+/// 100% pure Blood (`caps: []`, `0 unsafe`, zero heap allocations).
+namespace ntlm_wire
+
+/// 16 zero octets used for MIC zeroing during HMAC-MD5 computation.
+priv const ZEROS_16: [u8; 16] = [0u8; 16]
+
+/// 4 zero octets used for MS-NLMP `Z(4)` reserved/trailing blocks in `NTLMv2_CLIENT_CHALLENGE`.
+priv const ZEROS_4: [u8; 4] = [0u8; 4]
+
+/// MS-NLMP §2.2.2.7 NTLMv2 client challenge header prefix:
+/// `RespType (0x01) || HiRespType (0x01) || Reserved1 (0x0000) || Reserved2 (0x00000000)`.
+priv const NTLMV2_BLOB_PREFIX: [u8; 8] = [0x01u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+// ---------------------------------------------------------------------------
+// Constant-Time Comparison
+// ---------------------------------------------------------------------------
+
+/// Constant-time comparison of two 16-byte digests, keys, or MICs (zero heap allocations).
+@inline(always)
+@overflow(wrap)
+pub fn ct_eq_16(a: [u8; 16], b: [u8; 16]) -> bool {
+    let diff: u8 = (a[0u64] ^ b[0u64])
+        | (a[1u64] ^ b[1u64])
+        | (a[2u64] ^ b[2u64])
+        | (a[3u64] ^ b[3u64])
+        | (a[4u64] ^ b[4u64])
+        | (a[5u64] ^ b[5u64])
+        | (a[6u64] ^ b[6u64])
+        | (a[7u64] ^ b[7u64])
+        | (a[8u64] ^ b[8u64])
+        | (a[9u64] ^ b[9u64])
+        | (a[10u64] ^ b[10u64])
+        | (a[11u64] ^ b[11u64])
+        | (a[12u64] ^ b[12u64])
+        | (a[13u64] ^ b[13u64])
+        | (a[14u64] ^ b[14u64])
+        | (a[15u64] ^ b[15u64])
+    diff == 0u8
+}
+
+/// Constant-time comparison of two byte slices (returns `false` if lengths differ).
+@inline
+@overflow(wrap)
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        diff = diff | (a[i] ^ b[i])
+        i += 1u64
+    }
+    diff == 0u8
+}
+
+/// Return true if all 24 bytes of `b` are zero (used to detect omitted LMv2 response when
+/// `MsvAvTimestamp` is present per MS-NLMP §3.3.2).
+@inline
+pub fn is_all_zero(b: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        if b[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc UTF-8 <-> UTF-16LE Transcoding & Case Folding
+// ---------------------------------------------------------------------------
+
+/// Decoded Unicode scalar value and the next byte offset inside a UTF-8 buffer.
+@derive(Copy, Eq)
+priv struct Utf8Step {
+    cp: u32
+    next_pos: u64
+}
+
+/// Decode one validated UTF-8 codepoint starting at `pos`.
+@inline
+priv fn decode_utf8_step(src: [u8], pos: u64) -> Utf8Step fails { NtlmError } {
+    let n: u64 = src.len()
+    let b0: u8 = src[pos]
+    if b0 < 0x80u8 {
+        return Utf8Step { cp: b0.to_u32(), next_pos: pos + 1u64 }
+    }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if pos + 2u64 > n {
+            fail .InvalidUtf8 { offset: pos }
+        }
+        let b1: u8 = src[pos + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 {
+            fail .InvalidUtf8 { offset: pos }
+        }
+        let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+        return Utf8Step { cp, next_pos: pos + 2u64 }
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if pos + 3u64 > n {
+            fail .InvalidUtf8 { offset: pos }
+        }
+        let b1: u8 = src[pos + 1u64]
+        let b2: u8 = src[pos + 2u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+            fail .InvalidUtf8 { offset: pos }
+        }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 {
+            fail .InvalidUtf8 { offset: pos }
+        }
+        if b0 == 0xEDu8 && b1 > 0x9Fu8 {
+            fail .InvalidUtf8 { offset: pos }
+        }
+        let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((b1 & 0x3Fu8).to_u32() << 6u32)
+            | (b2 & 0x3Fu8).to_u32()
+        return Utf8Step { cp, next_pos: pos + 3u64 }
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if pos + 4u64 > n {
+            fail .InvalidUtf8 { offset: pos }
+        }
+        let b1: u8 = src[pos + 1u64]
+        let b2: u8 = src[pos + 2u64]
+        let b3: u8 = src[pos + 3u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            fail .InvalidUtf8 { offset: pos }
+        }
+        if b0 == 0xF0u8 && b1 < 0x90u8 {
+            fail .InvalidUtf8 { offset: pos }
+        }
+        if b0 == 0xF4u8 && b1 > 0x8Fu8 {
+            fail .InvalidUtf8 { offset: pos }
+        }
+        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b1 & 0x3Fu8).to_u32() << 12u32)
+            | ((b2 & 0x3Fu8).to_u32() << 6u32)
+            | (b3 & 0x3Fu8).to_u32()
+        return Utf8Step { cp, next_pos: pos + 4u64 }
+    }
+    fail .InvalidUtf8 { offset: pos }
+}
+
+/// Simple Unicode 1-to-1 uppercase fold matching MS-NLMP Windows `CharUpper` for ASCII and Latin-1.
+@inline(always)
+priv fn uppercase_codepoint(cp: u32) -> u32 {
+    if cp >= 0x61u32 && cp <= 0x7Au32 {
+        return cp - 0x20u32
+    }
+    if (cp >= 0xE0u32 && cp <= 0xF6u32) || (cp >= 0xF8u32 && cp <= 0xFEu32) {
+        return cp - 0x20u32
+    }
+    if cp == 0xFFu32 {
+        return 0x0178u32
+    }
+    if cp == 0xB5u32 {
+        return 0x039Cu32
+    }
+    cp
+}
+
+/// Validate UTF-8 bytes and return the exact encoded UTF-16LE byte length (`0` heap allocs).
+pub fn utf16le_byte_len(src: [u8]) -> u64 fails { NtlmError } {
+    let n: u64 = src.len()
+    let pos: u64 = 0u64
+    let out_len: u64 = 0u64
+    while pos < n {
+        let step: Utf8Step = decode_utf8_step(src, pos)?
+        if step.cp <= 0xFFFFu32 {
+            out_len += 2u64
+        } else {
+            out_len += 4u64
+        }
+        pos = step.next_pos
+    }
+    out_len
+}
+
+/// Validate UTF-8 bytes without allocating.
+pub fn validate_utf8(src: [u8]) -> () fails { NtlmError } {
+    let n: u64 = src.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let step: Utf8Step = decode_utf8_step(src, pos)?
+        pos = step.next_pos
+    }
+}
+
+/// Encode valid UTF-8 `src` into UTF-16LE bytes inside `out` with zero heap allocations.
+///
+/// Returns the number of bytes written (`2` bytes per BMP scalar, `4` bytes per astral surrogate pair).
+pub fn utf16le_from_utf8_into(src: [u8], mut out: [u8]) -> u64 fails { NtlmError } {
+    let n: u64 = src.len()
+    let cap: u64 = out.len()
+    let pos: u64 = 0u64
+    let w: u64 = 0u64
+    while pos < n {
+        let b0: u8 = src[pos]
+        if b0 < 0x80u8 {
+            if w + 2u64 > cap {
+                fail .BufferTooSmall { needed: w + 2u64, available: cap }
+            }
+            out[w] = b0
+            out[w + 1u64] = 0u8
+            w += 2u64
+            pos += 1u64
+        } else {
+            let step: Utf8Step = decode_utf8_step(src, pos)?
+            let cp: u32 = step.cp
+            if cp <= 0xFFFFu32 {
+                if w + 2u64 > cap {
+                    fail .BufferTooSmall { needed: w + 2u64, available: cap }
+                }
+                out[w] = (cp & 0xFFu32).to_u8()
+                out[w + 1u64] = ((cp >> 8u32) & 0xFFu32).to_u8()
+                w += 2u64
+            } else {
+                if w + 4u64 > cap {
+                    fail .BufferTooSmall { needed: w + 4u64, available: cap }
+                }
+                let u: u32 = cp - 0x1_0000u32
+                let hi: u32 = 0xD800u32 + (u >> 10u32)
+                let lo: u32 = 0xDC00u32 + (u & 0x03FFu32)
+                out[w] = (hi & 0xFFu32).to_u8()
+                out[w + 1u64] = ((hi >> 8u32) & 0xFFu32).to_u8()
+                out[w + 2u64] = (lo & 0xFFu32).to_u8()
+                out[w + 3u64] = ((lo >> 8u32) & 0xFFu32).to_u8()
+                w += 4u64
+            }
+            pos = step.next_pos
+        }
+    }
+    w
+}
+
+/// Encode valid UTF-8 `src` uppercased into UTF-16LE bytes inside `out` with zero heap allocations.
+///
+/// Used for `UPPER(user)` in MS-NLMP §3.3.2 `NTOWFv2`. Returns the number of bytes written.
+pub fn utf16le_upper_into(src: [u8], mut out: [u8]) -> u64 fails { NtlmError } {
+    let n: u64 = src.len()
+    let cap: u64 = out.len()
+    let pos: u64 = 0u64
+    let w: u64 = 0u64
+    while pos < n {
+        let b0: u8 = src[pos]
+        if b0 < 0x80u8 {
+            if w + 2u64 > cap {
+                fail .BufferTooSmall { needed: w + 2u64, available: cap }
+            }
+            let ub: u8 = if b0 >= 0x61u8 && b0 <= 0x7Au8 { b0 - 0x20u8 } else { b0 }
+            out[w] = ub
+            out[w + 1u64] = 0u8
+            w += 2u64
+            pos += 1u64
+        } else {
+            let step: Utf8Step = decode_utf8_step(src, pos)?
+            let cp: u32 = uppercase_codepoint(step.cp)
+            if cp <= 0xFFFFu32 {
+                if w + 2u64 > cap {
+                    fail .BufferTooSmall { needed: w + 2u64, available: cap }
+                }
+                out[w] = (cp & 0xFFu32).to_u8()
+                out[w + 1u64] = ((cp >> 8u32) & 0xFFu32).to_u8()
+                w += 2u64
+            } else {
+                if w + 4u64 > cap {
+                    fail .BufferTooSmall { needed: w + 4u64, available: cap }
+                }
+                let u: u32 = cp - 0x1_0000u32
+                let hi: u32 = 0xD800u32 + (u >> 10u32)
+                let lo: u32 = 0xDC00u32 + (u & 0x03FFu32)
+                out[w] = (hi & 0xFFu32).to_u8()
+                out[w + 1u64] = ((hi >> 8u32) & 0xFFu32).to_u8()
+                out[w + 2u64] = (lo & 0xFFu32).to_u8()
+                out[w + 3u64] = ((lo >> 8u32) & 0xFFu32).to_u8()
+                w += 4u64
+            }
+            pos = step.next_pos
+        }
+    }
+    w
+}
+
+/// Validate UTF-16LE bytes and return the exact decoded UTF-8 byte length (`0` heap allocs).
+pub fn utf8_byte_len_from_utf16le(src: [u8]) -> u64 fails { NtlmError } {
+    let n: u64 = src.len()
+    if (n & 1u64) != 0u64 {
+        fail .InvalidUtf16 { offset: n }
+    }
+    let pos: u64 = 0u64
+    let out_len: u64 = 0u64
+    while pos < n {
+        let u: u32 = std.bytes.load_u16_le(src, pos).to_u32()
+        pos += 2u64
+        if u < 0x80u32 {
+            out_len += 1u64
+        } else if u < 0x0800u32 {
+            out_len += 2u64
+        } else if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if pos + 2u64 > n {
+                fail .InvalidUtf16 { offset: pos - 2u64 }
+            }
+            let lo: u32 = std.bytes.load_u16_le(src, pos).to_u32()
+            if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                fail .InvalidUtf16 { offset: pos }
+            }
+            pos += 2u64
+            out_len += 4u64
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            fail .InvalidUtf16 { offset: pos - 2u64 }
+        } else {
+            out_len += 3u64
+        }
+    }
+    out_len
+}
+
+/// Decode UTF-16LE bytes `src` into UTF-8 inside `out` with zero heap allocations.
+///
+/// Rejects odd byte lengths and unpaired surrogates. Returns the number of UTF-8 bytes written.
+pub fn utf8_from_utf16le_into(src: [u8], mut out: [u8]) -> u64 fails { NtlmError } {
+    let n: u64 = src.len()
+    if (n & 1u64) != 0u64 {
+        fail .InvalidUtf16 { offset: n }
+    }
+    let cap: u64 = out.len()
+    let pos: u64 = 0u64
+    let w: u64 = 0u64
+    while pos < n {
+        let b0: u8 = src[pos]
+        let b1: u8 = src[pos + 1u64]
+        if b1 == 0u8 && b0 < 0x80u8 {
+            if w + 1u64 > cap {
+                fail .BufferTooSmall { needed: w + 1u64, available: cap }
+            }
+            out[w] = b0
+            w += 1u64
+            pos += 2u64
+        } else {
+            let u: u32 = b0.to_u32() | (b1.to_u32() << 8u32)
+            pos += 2u64
+            if u < 0x0800u32 {
+                if w + 2u64 > cap {
+                    fail .BufferTooSmall { needed: w + 2u64, available: cap }
+                }
+                out[w] = (0xC0u32 | (u >> 6u32)).to_u8()
+                out[w + 1u64] = (0x80u32 | (u & 0x3Fu32)).to_u8()
+                w += 2u64
+            } else if u >= 0xD800u32 && u <= 0xDBFFu32 {
+                if pos + 2u64 > n {
+                    fail .InvalidUtf16 { offset: pos - 2u64 }
+                }
+                let lo: u32 = std.bytes.load_u16_le(src, pos).to_u32()
+                if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                    fail .InvalidUtf16 { offset: pos }
+                }
+                pos += 2u64
+                let cp: u32 = 0x1_0000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                if w + 4u64 > cap {
+                    fail .BufferTooSmall { needed: w + 4u64, available: cap }
+                }
+                out[w] = (0xF0u32 | (cp >> 18u32)).to_u8()
+                out[w + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+                out[w + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+                out[w + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+                w += 4u64
+            } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+                fail .InvalidUtf16 { offset: pos - 2u64 }
+            } else {
+                if w + 3u64 > cap {
+                    fail .BufferTooSmall { needed: w + 3u64, available: cap }
+                }
+                out[w] = (0xE0u32 | (u >> 12u32)).to_u8()
+                out[w + 1u64] = (0x80u32 | ((u >> 6u32) & 0x3Fu32)).to_u8()
+                out[w + 2u64] = (0x80u32 | (u & 0x3Fu32)).to_u8()
+                w += 3u64
+            }
+        }
+    }
+    w
+}
+
+// ---------------------------------------------------------------------------
+// MD4 (RFC 1320) — Unrolled Zero-Alloc Stack Streaming Implementation
+// ---------------------------------------------------------------------------
+
+/// Streaming RFC 1320 MD4 hasher living entirely on the stack (zero heap allocations).
+pub struct Md4 {
+    priv h: [u32; 4]
+    priv block: [u8; 64]
+    priv buf_len: u64
+    priv total_len: u64
+}
+
+/// Create a fresh RFC 1320 MD4 streaming hasher.
+@inline(always)
+pub fn Md4.new() -> Md4 {
+    Md4 {
+        h: [
+            0x6745_2301u32,
+            0xEFCD_AB89u32,
+            0x98BA_DCFEu32,
+            0x1032_5476u32,
+        ],
+        block: [0u8; 64],
+        buf_len: 0u64,
+        total_len: 0u64,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn md4_r1(a: u32, b: u32, c: u32, d: u32, x: u32, s: u32) -> u32 {
+    let f: u32 = d ^ (b & (c ^ d))
+    (a + f + x).rotate_left(s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn md4_r2(a: u32, b: u32, c: u32, d: u32, x: u32, s: u32) -> u32 {
+    let g: u32 = (b & c) | (d & (b | c))
+    (a + g + x + 0x5A82_7999u32).rotate_left(s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn md4_r3(a: u32, b: u32, c: u32, d: u32, x: u32, s: u32) -> u32 {
+    let f: u32 = b ^ c ^ d
+    (a + f + x + 0x6ED9_EBA1u32).rotate_left(s)
+}
+
+@overflow(wrap)
+priv fn md4_compress(mut h: [u32; 4], blk: [u8], at: u64) {
+    let m0: u32 = std.bytes.load_u32_le(blk, at)
+    let m1: u32 = std.bytes.load_u32_le(blk, at + 4u64)
+    let m2: u32 = std.bytes.load_u32_le(blk, at + 8u64)
+    let m3: u32 = std.bytes.load_u32_le(blk, at + 12u64)
+    let m4: u32 = std.bytes.load_u32_le(blk, at + 16u64)
+    let m5: u32 = std.bytes.load_u32_le(blk, at + 20u64)
+    let m6: u32 = std.bytes.load_u32_le(blk, at + 24u64)
+    let m7: u32 = std.bytes.load_u32_le(blk, at + 28u64)
+    let m8: u32 = std.bytes.load_u32_le(blk, at + 32u64)
+    let m9: u32 = std.bytes.load_u32_le(blk, at + 36u64)
+    let m10: u32 = std.bytes.load_u32_le(blk, at + 40u64)
+    let m11: u32 = std.bytes.load_u32_le(blk, at + 44u64)
+    let m12: u32 = std.bytes.load_u32_le(blk, at + 48u64)
+    let m13: u32 = std.bytes.load_u32_le(blk, at + 52u64)
+    let m14: u32 = std.bytes.load_u32_le(blk, at + 56u64)
+    let m15: u32 = std.bytes.load_u32_le(blk, at + 60u64)
+
+    let a: u32 = h[0u64]
+    let b: u32 = h[1u64]
+    let c: u32 = h[2u64]
+    let d: u32 = h[3u64]
+
+    // Round 1
+    a = md4_r1(a, b, c, d, m0, 3u32)
+    d = md4_r1(d, a, b, c, m1, 7u32)
+    c = md4_r1(c, d, a, b, m2, 11u32)
+    b = md4_r1(b, c, d, a, m3, 19u32)
+    a = md4_r1(a, b, c, d, m4, 3u32)
+    d = md4_r1(d, a, b, c, m5, 7u32)
+    c = md4_r1(c, d, a, b, m6, 11u32)
+    b = md4_r1(b, c, d, a, m7, 19u32)
+    a = md4_r1(a, b, c, d, m8, 3u32)
+    d = md4_r1(d, a, b, c, m9, 7u32)
+    c = md4_r1(c, d, a, b, m10, 11u32)
+    b = md4_r1(b, c, d, a, m11, 19u32)
+    a = md4_r1(a, b, c, d, m12, 3u32)
+    d = md4_r1(d, a, b, c, m13, 7u32)
+    c = md4_r1(c, d, a, b, m14, 11u32)
+    b = md4_r1(b, c, d, a, m15, 19u32)
+
+    // Round 2
+    a = md4_r2(a, b, c, d, m0, 3u32)
+    d = md4_r2(d, a, b, c, m4, 5u32)
+    c = md4_r2(c, d, a, b, m8, 9u32)
+    b = md4_r2(b, c, d, a, m12, 13u32)
+    a = md4_r2(a, b, c, d, m1, 3u32)
+    d = md4_r2(d, a, b, c, m5, 5u32)
+    c = md4_r2(c, d, a, b, m9, 9u32)
+    b = md4_r2(b, c, d, a, m13, 13u32)
+    a = md4_r2(a, b, c, d, m2, 3u32)
+    d = md4_r2(d, a, b, c, m6, 5u32)
+    c = md4_r2(c, d, a, b, m10, 9u32)
+    b = md4_r2(b, c, d, a, m14, 13u32)
+    a = md4_r2(a, b, c, d, m3, 3u32)
+    d = md4_r2(d, a, b, c, m7, 5u32)
+    c = md4_r2(c, d, a, b, m11, 9u32)
+    b = md4_r2(b, c, d, a, m15, 13u32)
+
+    // Round 3
+    a = md4_r3(a, b, c, d, m0, 3u32)
+    d = md4_r3(d, a, b, c, m8, 9u32)
+    c = md4_r3(c, d, a, b, m4, 11u32)
+    b = md4_r3(b, c, d, a, m12, 15u32)
+    a = md4_r3(a, b, c, d, m2, 3u32)
+    d = md4_r3(d, a, b, c, m10, 9u32)
+    c = md4_r3(c, d, a, b, m6, 11u32)
+    b = md4_r3(b, c, d, a, m14, 15u32)
+    a = md4_r3(a, b, c, d, m1, 3u32)
+    d = md4_r3(d, a, b, c, m9, 9u32)
+    c = md4_r3(c, d, a, b, m5, 11u32)
+    b = md4_r3(b, c, d, a, m13, 15u32)
+    a = md4_r3(a, b, c, d, m3, 3u32)
+    d = md4_r3(d, a, b, c, m11, 9u32)
+    c = md4_r3(c, d, a, b, m7, 11u32)
+    b = md4_r3(b, c, d, a, m15, 15u32)
+
+    h[0u64] = h[0u64] + a
+    h[1u64] = h[1u64] + b
+    h[2u64] = h[2u64] + c
+    h[3u64] = h[3u64] + d
+}
+
+/// Absorb `data` into the streaming MD4 state with zero heap allocations.
+@inline
+@overflow(wrap)
+pub fn Md4.update(mut s: Md4, data: [u8]) {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return
+    }
+    s.total_len = s.total_len + n
+    let pos: u64 = 0u64
+
+    if s.buf_len > 0u64 {
+        let need: u64 = 64u64 - s.buf_len
+        let take: u64 = if n < need { n } else { need }
+        let _ = std.slice.copy_bytes(mut s.block[s.buf_len..s.buf_len + take], data[0u64..take])
+        s.buf_len = s.buf_len + take
+        pos = take
+        if s.buf_len == 64u64 {
+            md4_compress(mut s.h, s.block, 0u64)
+            s.buf_len = 0u64
+        }
+    }
+
+    while pos + 64u64 <= n {
+        md4_compress(mut s.h, data, pos)
+        pos += 64u64
+    }
+
+    let rem: u64 = n - pos
+    if rem > 0u64 {
+        let _ = std.slice.copy_bytes(mut s.block[0u64..rem], data[pos..n])
+        s.buf_len = rem
+    }
+}
+
+/// Absorb a single byte into the streaming MD4 state.
+@inline(always)
+@overflow(wrap)
+pub fn Md4.update_byte(mut s: Md4, b: u8) {
+    s.total_len = s.total_len + 1u64
+    s.block[s.buf_len] = b
+    s.buf_len = s.buf_len + 1u64
+    if s.buf_len == 64u64 {
+        md4_compress(mut s.h, s.block, 0u64)
+        s.buf_len = 0u64
+    }
+}
+
+/// Stream a validated UTF-8 slice into MD4 encoded as UTF-16LE with zero heap allocations.
+pub fn Md4.update_utf16le_from_utf8(mut s: Md4, utf8: [u8]) -> () fails { NtlmError } {
+    let n: u64 = utf8.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b0: u8 = utf8[pos]
+        if b0 < 0x80u8 {
+            s.update_byte(b0)
+            s.update_byte(0u8)
+            pos += 1u64
+        } else {
+            let step: Utf8Step = decode_utf8_step(utf8, pos)?
+            let cp: u32 = step.cp
+            if cp <= 0xFFFFu32 {
+                s.update_byte((cp & 0xFFu32).to_u8())
+                s.update_byte(((cp >> 8u32) & 0xFFu32).to_u8())
+            } else {
+                let u: u32 = cp - 0x1_0000u32
+                let hi: u32 = 0xD800u32 + (u >> 10u32)
+                let lo: u32 = 0xDC00u32 + (u & 0x03FFu32)
+                s.update_byte((hi & 0xFFu32).to_u8())
+                s.update_byte(((hi >> 8u32) & 0xFFu32).to_u8())
+                s.update_byte((lo & 0xFFu32).to_u8())
+                s.update_byte(((lo >> 8u32) & 0xFFu32).to_u8())
+            }
+            pos = step.next_pos
+        }
+    }
+}
+
+/// Finalize the MD4 state and return the 16-byte digest.
+@overflow(wrap)
+pub fn Md4.finalize(mut s: Md4) -> [u8; 16] {
+    let bit_len: u64 = s.total_len << 3u64
+    s.block[s.buf_len] = 0x80u8
+    s.buf_len = s.buf_len + 1u64
+
+    if s.buf_len > 56u64 {
+        while s.buf_len < 64u64 {
+            s.block[s.buf_len] = 0u8
+            s.buf_len = s.buf_len + 1u64
+        }
+        md4_compress(mut s.h, s.block, 0u64)
+        s.buf_len = 0u64
+    }
+
+    while s.buf_len < 56u64 {
+        s.block[s.buf_len] = 0u8
+        s.buf_len = s.buf_len + 1u64
+    }
+    std.bytes.store_u64_le_slice(mut s.block, 56u64, bit_len)
+    md4_compress(mut s.h, s.block, 0u64)
+
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut out, 0u64, s.h[0u64])
+    std.bytes.store_u32_le_slice(mut out, 4u64, s.h[1u64])
+    std.bytes.store_u32_le_slice(mut out, 8u64, s.h[2u64])
+    std.bytes.store_u32_le_slice(mut out, 12u64, s.h[3u64])
+    out
+}
+
+/// Compute single-shot RFC 1320 MD4 over `data` with zero heap allocations.
+@inline
+pub fn md4(data: [u8]) -> [u8; 16] {
+    let s: Md4 = Md4.new()
+    s.update(data)
+    s.finalize()
+}
+
+// ---------------------------------------------------------------------------
+// MD5 (RFC 1321) — Unrolled Zero-Alloc Stack Streaming Implementation
+// ---------------------------------------------------------------------------
+
+/// Streaming RFC 1321 MD5 hasher living entirely on the stack (zero heap allocations).
+pub struct Md5 {
+    priv h: [u32; 4]
+    priv block: [u8; 64]
+    priv buf_len: u64
+    priv total_len: u64
+}
+
+/// Create a fresh RFC 1321 MD5 streaming hasher.
+@inline(always)
+pub fn Md5.new() -> Md5 {
+    Md5 {
+        h: [
+            0x6745_2301u32,
+            0xEFCD_AB89u32,
+            0x98BA_DCFEu32,
+            0x1032_5476u32,
+        ],
+        block: [0u8; 64],
+        buf_len: 0u64,
+        total_len: 0u64,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn md5_r1(a: u32, b: u32, c: u32, d: u32, x: u32, s: u32, k: u32) -> u32 {
+    let f: u32 = d ^ (b & (c ^ d))
+    b + (a + f + x + k).rotate_left(s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn md5_r2(a: u32, b: u32, c: u32, d: u32, x: u32, s: u32, k: u32) -> u32 {
+    let f: u32 = c ^ (d & (b ^ c))
+    b + (a + f + x + k).rotate_left(s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn md5_r3(a: u32, b: u32, c: u32, d: u32, x: u32, s: u32, k: u32) -> u32 {
+    let f: u32 = b ^ c ^ d
+    b + (a + f + x + k).rotate_left(s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn md5_r4(a: u32, b: u32, c: u32, d: u32, x: u32, s: u32, k: u32) -> u32 {
+    let f: u32 = c ^ (b | (~d))
+    b + (a + f + x + k).rotate_left(s)
+}
+
+@overflow(wrap)
+priv fn md5_compress(mut h: [u32; 4], blk: [u8], at: u64) {
+    let m0: u32 = std.bytes.load_u32_le(blk, at)
+    let m1: u32 = std.bytes.load_u32_le(blk, at + 4u64)
+    let m2: u32 = std.bytes.load_u32_le(blk, at + 8u64)
+    let m3: u32 = std.bytes.load_u32_le(blk, at + 12u64)
+    let m4: u32 = std.bytes.load_u32_le(blk, at + 16u64)
+    let m5: u32 = std.bytes.load_u32_le(blk, at + 20u64)
+    let m6: u32 = std.bytes.load_u32_le(blk, at + 24u64)
+    let m7: u32 = std.bytes.load_u32_le(blk, at + 28u64)
+    let m8: u32 = std.bytes.load_u32_le(blk, at + 32u64)
+    let m9: u32 = std.bytes.load_u32_le(blk, at + 36u64)
+    let m10: u32 = std.bytes.load_u32_le(blk, at + 40u64)
+    let m11: u32 = std.bytes.load_u32_le(blk, at + 44u64)
+    let m12: u32 = std.bytes.load_u32_le(blk, at + 48u64)
+    let m13: u32 = std.bytes.load_u32_le(blk, at + 52u64)
+    let m14: u32 = std.bytes.load_u32_le(blk, at + 56u64)
+    let m15: u32 = std.bytes.load_u32_le(blk, at + 60u64)
+
+    let a: u32 = h[0u64]
+    let b: u32 = h[1u64]
+    let c: u32 = h[2u64]
+    let d: u32 = h[3u64]
+
+    // Round 1
+    a = md5_r1(a, b, c, d, m0, 7u32, 0xD76A_A478u32)
+    d = md5_r1(d, a, b, c, m1, 12u32, 0xE8C7_B756u32)
+    c = md5_r1(c, d, a, b, m2, 17u32, 0x2420_70DBu32)
+    b = md5_r1(b, c, d, a, m3, 22u32, 0xC1BD_CEEEu32)
+    a = md5_r1(a, b, c, d, m4, 7u32, 0xF57C_0FAFu32)
+    d = md5_r1(d, a, b, c, m5, 12u32, 0x4787_C62Au32)
+    c = md5_r1(c, d, a, b, m6, 17u32, 0xA830_4613u32)
+    b = md5_r1(b, c, d, a, m7, 22u32, 0xFD46_9501u32)
+    a = md5_r1(a, b, c, d, m8, 7u32, 0x6980_98D8u32)
+    d = md5_r1(d, a, b, c, m9, 12u32, 0x8B44_F7AFu32)
+    c = md5_r1(c, d, a, b, m10, 17u32, 0xFFFF_5BB1u32)
+    b = md5_r1(b, c, d, a, m11, 22u32, 0x895C_D7BEu32)
+    a = md5_r1(a, b, c, d, m12, 7u32, 0x6B90_1122u32)
+    d = md5_r1(d, a, b, c, m13, 12u32, 0xFD98_7193u32)
+    c = md5_r1(c, d, a, b, m14, 17u32, 0xA679_438Eu32)
+    b = md5_r1(b, c, d, a, m15, 22u32, 0x49B4_0821u32)
+
+    // Round 2
+    a = md5_r2(a, b, c, d, m1, 5u32, 0xF61E_2562u32)
+    d = md5_r2(d, a, b, c, m6, 9u32, 0xC040_B340u32)
+    c = md5_r2(c, d, a, b, m11, 14u32, 0x265E_5A51u32)
+    b = md5_r2(b, c, d, a, m0, 20u32, 0xE9B6_C7AAu32)
+    a = md5_r2(a, b, c, d, m5, 5u32, 0xD62F_105Du32)
+    d = md5_r2(d, a, b, c, m10, 9u32, 0x0244_1453u32)
+    c = md5_r2(c, d, a, b, m15, 14u32, 0xD8A1_E681u32)
+    b = md5_r2(b, c, d, a, m4, 20u32, 0xE7D3_FBC8u32)
+    a = md5_r2(a, b, c, d, m9, 5u32, 0x21E1_CDE6u32)
+    d = md5_r2(d, a, b, c, m14, 9u32, 0xC337_07D6u32)
+    c = md5_r2(c, d, a, b, m3, 14u32, 0xF4D5_0D87u32)
+    b = md5_r2(b, c, d, a, m8, 20u32, 0x455A_14EDu32)
+    a = md5_r2(a, b, c, d, m13, 5u32, 0xA9E3_E905u32)
+    d = md5_r2(d, a, b, c, m2, 9u32, 0xFCEF_A3F8u32)
+    c = md5_r2(c, d, a, b, m7, 14u32, 0x676F_02D9u32)
+    b = md5_r2(b, c, d, a, m12, 20u32, 0x8D2A_4C8Au32)
+
+    // Round 3
+    a = md5_r3(a, b, c, d, m5, 4u32, 0xFFFA_3942u32)
+    d = md5_r3(d, a, b, c, m8, 11u32, 0x8771_F681u32)
+    c = md5_r3(c, d, a, b, m11, 16u32, 0x6D9D_6122u32)
+    b = md5_r3(b, c, d, a, m14, 23u32, 0xFDE5_380Cu32)
+    a = md5_r3(a, b, c, d, m1, 4u32, 0xA4BE_EA44u32)
+    d = md5_r3(d, a, b, c, m4, 11u32, 0x4BDE_CFA9u32)
+    c = md5_r3(c, d, a, b, m7, 16u32, 0xF6BB_4B60u32)
+    b = md5_r3(b, c, d, a, m10, 23u32, 0xBEBF_BC70u32)
+    a = md5_r3(a, b, c, d, m13, 4u32, 0x289B_7EC6u32)
+    d = md5_r3(d, a, b, c, m0, 11u32, 0xEAA1_27FAu32)
+    c = md5_r3(c, d, a, b, m3, 16u32, 0xD4EF_3085u32)
+    b = md5_r3(b, c, d, a, m6, 23u32, 0x0488_1D05u32)
+    a = md5_r3(a, b, c, d, m9, 4u32, 0xD9D4_D039u32)
+    d = md5_r3(d, a, b, c, m12, 11u32, 0xE6DB_99E5u32)
+    c = md5_r3(c, d, a, b, m15, 16u32, 0x1FA2_7CF8u32)
+    b = md5_r3(b, c, d, a, m2, 23u32, 0xC4AC_5665u32)
+
+    // Round 4
+    a = md5_r4(a, b, c, d, m0, 6u32, 0xF429_2244u32)
+    d = md5_r4(d, a, b, c, m7, 10u32, 0x432A_FF97u32)
+    c = md5_r4(c, d, a, b, m14, 15u32, 0xAB94_23A7u32)
+    b = md5_r4(b, c, d, a, m5, 21u32, 0xFC93_A039u32)
+    a = md5_r4(a, b, c, d, m12, 6u32, 0x655B_59C3u32)
+    d = md5_r4(d, a, b, c, m3, 10u32, 0x8F0C_CC92u32)
+    c = md5_r4(c, d, a, b, m10, 15u32, 0xFFEF_F47Du32)
+    b = md5_r4(b, c, d, a, m1, 21u32, 0x8584_5DD1u32)
+    a = md5_r4(a, b, c, d, m8, 6u32, 0x6FA8_7E4Fu32)
+    d = md5_r4(d, a, b, c, m15, 10u32, 0xFE2C_E6E0u32)
+    c = md5_r4(c, d, a, b, m6, 15u32, 0xA301_4314u32)
+    b = md5_r4(b, c, d, a, m13, 21u32, 0x4E08_11A1u32)
+    a = md5_r4(a, b, c, d, m4, 6u32, 0xF753_7E82u32)
+    d = md5_r4(d, a, b, c, m11, 10u32, 0xBD3A_F235u32)
+    c = md5_r4(c, d, a, b, m2, 15u32, 0x2AD7_D2BBu32)
+    b = md5_r4(b, c, d, a, m9, 21u32, 0xEB86_D391u32)
+
+    h[0u64] = h[0u64] + a
+    h[1u64] = h[1u64] + b
+    h[2u64] = h[2u64] + c
+    h[3u64] = h[3u64] + d
+}
+
+/// Absorb `data` into the streaming MD5 state with zero heap allocations.
+@inline
+@overflow(wrap)
+pub fn Md5.update(mut s: Md5, data: [u8]) {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return
+    }
+    s.total_len = s.total_len + n
+    let pos: u64 = 0u64
+
+    if s.buf_len > 0u64 {
+        let need: u64 = 64u64 - s.buf_len
+        let take: u64 = if n < need { n } else { need }
+        let _ = std.slice.copy_bytes(mut s.block[s.buf_len..s.buf_len + take], data[0u64..take])
+        s.buf_len = s.buf_len + take
+        pos = take
+        if s.buf_len == 64u64 {
+            md5_compress(mut s.h, s.block, 0u64)
+            s.buf_len = 0u64
+        }
+    }
+
+    while pos + 64u64 <= n {
+        md5_compress(mut s.h, data, pos)
+        pos += 64u64
+    }
+
+    let rem: u64 = n - pos
+    if rem > 0u64 {
+        let _ = std.slice.copy_bytes(mut s.block[0u64..rem], data[pos..n])
+        s.buf_len = rem
+    }
+}
+
+/// Absorb a single byte into the streaming MD5 state.
+@inline(always)
+@overflow(wrap)
+pub fn Md5.update_byte(mut s: Md5, b: u8) {
+    s.total_len = s.total_len + 1u64
+    s.block[s.buf_len] = b
+    s.buf_len = s.buf_len + 1u64
+    if s.buf_len == 64u64 {
+        md5_compress(mut s.h, s.block, 0u64)
+        s.buf_len = 0u64
+    }
+}
+
+/// Absorb 16 zero octets into the streaming MD5 state (zero allocations).
+@inline(always)
+pub fn Md5.update_zeros_16(mut s: Md5) {
+    s.update(ZEROS_16)
+}
+
+/// Finalize the MD5 state and return the 16-byte digest.
+@overflow(wrap)
+pub fn Md5.finalize(mut s: Md5) -> [u8; 16] {
+    let bit_len: u64 = s.total_len << 3u64
+    s.block[s.buf_len] = 0x80u8
+    s.buf_len = s.buf_len + 1u64
+
+    if s.buf_len > 56u64 {
+        while s.buf_len < 64u64 {
+            s.block[s.buf_len] = 0u8
+            s.buf_len = s.buf_len + 1u64
+        }
+        md5_compress(mut s.h, s.block, 0u64)
+        s.buf_len = 0u64
+    }
+
+    while s.buf_len < 56u64 {
+        s.block[s.buf_len] = 0u8
+        s.buf_len = s.buf_len + 1u64
+    }
+    std.bytes.store_u64_le_slice(mut s.block, 56u64, bit_len)
+    md5_compress(mut s.h, s.block, 0u64)
+
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut out, 0u64, s.h[0u64])
+    std.bytes.store_u32_le_slice(mut out, 4u64, s.h[1u64])
+    std.bytes.store_u32_le_slice(mut out, 8u64, s.h[2u64])
+    std.bytes.store_u32_le_slice(mut out, 12u64, s.h[3u64])
+    out
+}
+
+/// Compute single-shot RFC 1321 MD5 over `data` with zero heap allocations.
+@inline
+pub fn md5(data: [u8]) -> [u8; 16] {
+    let s: Md5 = Md5.new()
+    s.update(data)
+    s.finalize()
+}
+
+// ---------------------------------------------------------------------------
+// HMAC-MD5 (RFC 2104 / RFC 2202) — Stack-Streaming & Single-Shot (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Streaming RFC 2104 HMAC-MD5 state living entirely on the stack (zero heap allocations).
+pub struct HmacMd5 {
+    priv inner: Md5
+    priv opad: [u8; 64]
+}
+
+/// Initialize a streaming HMAC-MD5 state with arbitrary-length `key`.
+@overflow(wrap)
+pub fn HmacMd5.new(key: [u8]) -> HmacMd5 {
+    let kblock: [u8; 64] = [0u8; 64]
+    if key.len() > 64u64 {
+        let kh: [u8; 16] = md5(key)
+        let _ = std.slice.copy_bytes(mut kblock[0u64..16u64], kh)
+    } else if key.len() > 0u64 {
+        let _ = std.slice.copy_bytes(mut kblock[0u64..key.len()], key)
+    }
+
+    let ipad: [u8; 64] = [0u8; 64]
+    let opad: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let kb: u8 = kblock[i]
+        ipad[i] = kb ^ 0x36u8
+        opad[i] = kb ^ 0x5Cu8
+        i += 1u64
+    }
+
+    let inner: Md5 = Md5.new()
+    inner.update(ipad)
+    HmacMd5 { inner, opad }
+}
+
+/// Fast initializer for fixed 16-byte keys (used throughout MS-NLMP NTOWFv2 / NTProofStr / MIC).
+@inline
+@overflow(wrap)
+pub fn HmacMd5.new_key16(key: [u8; 16]) -> HmacMd5 {
+    let ipad: [u8; 64] = [0x36u8; 64]
+    let opad: [u8; 64] = [0x5Cu8; 64]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let kb: u8 = key[i]
+        ipad[i] = kb ^ 0x36u8
+        opad[i] = kb ^ 0x5Cu8
+        i += 1u64
+    }
+    let inner: Md5 = Md5.new()
+    inner.update(ipad)
+    HmacMd5 { inner, opad }
+}
+
+/// Absorb `data` into the streaming HMAC-MD5 state.
+@inline(always)
+pub fn HmacMd5.update(mut h: HmacMd5, data: [u8]) {
+    h.inner.update(data)
+}
+
+/// Absorb a single byte into the streaming HMAC-MD5 state.
+@inline(always)
+pub fn HmacMd5.update_byte(mut h: HmacMd5, b: u8) {
+    h.inner.update_byte(b)
+}
+
+/// Absorb 16 zero octets into the streaming HMAC-MD5 state.
+@inline(always)
+pub fn HmacMd5.update_zeros_16(mut h: HmacMd5) {
+    h.inner.update(ZEROS_16)
+}
+
+/// Stream a validated UTF-8 slice into HMAC-MD5 encoded as UTF-16LE (zero heap allocs).
+pub fn HmacMd5.update_utf16le_from_utf8(mut h: HmacMd5, utf8: [u8]) -> () fails { NtlmError } {
+    let n: u64 = utf8.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b0: u8 = utf8[pos]
+        if b0 < 0x80u8 {
+            h.inner.update_byte(b0)
+            h.inner.update_byte(0u8)
+            pos += 1u64
+        } else {
+            let step: Utf8Step = decode_utf8_step(utf8, pos)?
+            let cp: u32 = step.cp
+            if cp <= 0xFFFFu32 {
+                h.inner.update_byte((cp & 0xFFu32).to_u8())
+                h.inner.update_byte(((cp >> 8u32) & 0xFFu32).to_u8())
+            } else {
+                let u: u32 = cp - 0x1_0000u32
+                let hi: u32 = 0xD800u32 + (u >> 10u32)
+                let lo: u32 = 0xDC00u32 + (u & 0x03FFu32)
+                h.inner.update_byte((hi & 0xFFu32).to_u8())
+                h.inner.update_byte(((hi >> 8u32) & 0xFFu32).to_u8())
+                h.inner.update_byte((lo & 0xFFu32).to_u8())
+                h.inner.update_byte(((lo >> 8u32) & 0xFFu32).to_u8())
+            }
+            pos = step.next_pos
+        }
+    }
+}
+
+/// Stream a validated UTF-8 slice uppercased and encoded as UTF-16LE into HMAC-MD5 (zero heap allocs).
+pub fn HmacMd5.update_utf16le_upper_from_utf8(mut h: HmacMd5, utf8: [u8]) -> () fails { NtlmError } {
+    let n: u64 = utf8.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b0: u8 = utf8[pos]
+        if b0 < 0x80u8 {
+            let ub: u8 = if b0 >= 0x61u8 && b0 <= 0x7Au8 { b0 - 0x20u8 } else { b0 }
+            h.inner.update_byte(ub)
+            h.inner.update_byte(0u8)
+            pos += 1u64
+        } else {
+            let step: Utf8Step = decode_utf8_step(utf8, pos)?
+            let cp: u32 = uppercase_codepoint(step.cp)
+            if cp <= 0xFFFFu32 {
+                h.inner.update_byte((cp & 0xFFu32).to_u8())
+                h.inner.update_byte(((cp >> 8u32) & 0xFFu32).to_u8())
+            } else {
+                let u: u32 = cp - 0x1_0000u32
+                let hi: u32 = 0xD800u32 + (u >> 10u32)
+                let lo: u32 = 0xDC00u32 + (u & 0x03FFu32)
+                h.inner.update_byte((hi & 0xFFu32).to_u8())
+                h.inner.update_byte(((hi >> 8u32) & 0xFFu32).to_u8())
+                h.inner.update_byte((lo & 0xFFu32).to_u8())
+                h.inner.update_byte(((lo >> 8u32) & 0xFFu32).to_u8())
+            }
+            pos = step.next_pos
+        }
+    }
+}
+
+/// Stream a validated UTF-16LE slice uppercased directly into HMAC-MD5 without allocating.
+pub fn HmacMd5.update_utf16le_upper_from_utf16le(mut h: HmacMd5, utf16le: [u8]) -> () fails { NtlmError } {
+    let n: u64 = utf16le.len()
+    if (n & 1u64) != 0u64 {
+        fail .InvalidUtf16 { offset: n }
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let u: u32 = std.bytes.load_u16_le(utf16le, pos).to_u32()
+        pos += 2u64
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if pos + 2u64 > n {
+                fail .InvalidUtf16 { offset: pos - 2u64 }
+            }
+            let lo: u32 = std.bytes.load_u16_le(utf16le, pos).to_u32()
+            if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                fail .InvalidUtf16 { offset: pos }
+            }
+            pos += 2u64
+            h.inner.update_byte((u & 0xFFu32).to_u8())
+            h.inner.update_byte(((u >> 8u32) & 0xFFu32).to_u8())
+            h.inner.update_byte((lo & 0xFFu32).to_u8())
+            h.inner.update_byte(((lo >> 8u32) & 0xFFu32).to_u8())
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            fail .InvalidUtf16 { offset: pos - 2u64 }
+        } else {
+            let up: u32 = uppercase_codepoint(u)
+            h.inner.update_byte((up & 0xFFu32).to_u8())
+            h.inner.update_byte(((up >> 8u32) & 0xFFu32).to_u8())
+        }
+    }
+}
+
+/// Finalize the streaming HMAC-MD5 state and return the 16-byte MAC digest.
+pub fn HmacMd5.finalize(mut h: HmacMd5) -> [u8; 16] {
+    let inner_digest: [u8; 16] = h.inner.finalize()
+    let outer: Md5 = Md5.new()
+    outer.update(h.opad)
+    outer.update(inner_digest)
+    outer.finalize()
+}
+
+/// Compute single-shot RFC 2104 HMAC-MD5 over `data` using `key` (zero heap allocations).
+@inline
+pub fn hmac_md5(key: [u8], data: [u8]) -> [u8; 16] {
+    let h: HmacMd5 = HmacMd5.new(key)
+    h.update(data)
+    h.finalize()
+}
+
+// ---------------------------------------------------------------------------
+// MS-NLMP v1 / v2 KDFs, Proof Strings, Session Base Key, and MIC (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// MS-NLMP §3.3.1 `NTOWFv1(Passwd)` = `MD4(UTF16LE(Passwd))` (zero heap allocations).
+pub fn ntowfv1(password_utf8: [u8]) -> [u8; 16] fails { NtlmError } {
+    let s: Md4 = Md4.new()
+    s.update_utf16le_from_utf8(password_utf8)?
+    s.finalize()
+}
+
+/// MS-NLMP §3.3.2 `NTOWFv2` from a precomputed 16-byte NT hash (`NTOWFv1(Passwd)`):
+/// `HMAC-MD5(nt_hash, UTF16LE(UPPER(user) + domain))` (zero heap allocations).
+pub fn ntowfv2_from_nt_hash(
+    nt_hash: [u8; 16],
+    user_utf8: [u8],
+    domain_utf8: [u8],
+) -> [u8; 16] fails { NtlmError } {
+    let h: HmacMd5 = HmacMd5.new_key16(nt_hash)
+    h.update_utf16le_upper_from_utf8(user_utf8)?
+    h.update_utf16le_from_utf8(domain_utf8)?
+    h.finalize()
+}
+
+/// MS-NLMP §3.3.2 `NTOWFv2(Passwd, User, UserDom)`:
+/// `HMAC-MD5(MD4(UTF16LE(password)), UTF16LE(UPPER(user) + domain))` (zero heap allocations).
+pub fn ntowfv2(
+    password_utf8: [u8],
+    user_utf8: [u8],
+    domain_utf8: [u8],
+) -> [u8; 16] fails { NtlmError } {
+    let nt_hash: [u8; 16] = ntowfv1(password_utf8)?
+    ntowfv2_from_nt_hash(nt_hash, user_utf8, domain_utf8)?
+}
+
+/// MS-NLMP §3.3.2 `NTOWFv2` directly from wire-encoded `user` and `domain` slices (UTF-16LE if
+/// `is_unicode` is true, else UTF-8/OEM) with zero heap allocations.
+pub fn ntowfv2_from_wire(
+    nt_hash: [u8; 16],
+    user_wire: [u8],
+    domain_wire: [u8],
+    is_unicode: bool,
+) -> [u8; 16] fails { NtlmError } {
+    let h: HmacMd5 = HmacMd5.new_key16(nt_hash)
+    if is_unicode {
+        let _ = utf8_byte_len_from_utf16le(domain_wire)?
+        h.update_utf16le_upper_from_utf16le(user_wire)?
+        h.update(domain_wire)
+    } else {
+        h.update_utf16le_upper_from_utf8(user_wire)?
+        h.update_utf16le_from_utf8(domain_wire)?
+    }
+    h.finalize()
+}
+
+/// MS-NLMP §3.3.2 `NTProofStr` = `HMAC-MD5(ResponseKeyNT, ServerChallenge || NTLMv2ClientChallenge)`.
+@inline
+pub fn ntlmv2_nt_proof_str(
+    response_key_nt: [u8; 16],
+    server_challenge: [u8; 8],
+    client_challenge_blob: [u8],
+) -> [u8; 16] {
+    let h: HmacMd5 = HmacMd5.new_key16(response_key_nt)
+    h.update(server_challenge)
+    h.update(client_challenge_blob)
+    h.finalize()
+}
+
+/// Stream-compute `NTProofStr` directly from parts without materializing the `temp` blob
+/// (`0` heap allocations, arbitrary `target_info` length).
+///
+/// Computes `HMAC-MD5(ResponseKeyNT, ServerChallenge || 0x01 || 0x01 || Z(6) || timestamp_le ||
+/// client_challenge || Z(4) || target_info || Z(4))`.
+pub fn ntlmv2_nt_proof_str_parts(
+    response_key_nt: [u8; 16],
+    server_challenge: [u8; 8],
+    timestamp: u64,
+    client_challenge: [u8; 8],
+    target_info: [u8],
+) -> [u8; 16] {
+    let ts_bytes: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut ts_bytes, 0u64, timestamp)
+
+    let h: HmacMd5 = HmacMd5.new_key16(response_key_nt)
+    h.update(server_challenge)
+    h.update(NTLMV2_BLOB_PREFIX)
+    h.update(ts_bytes)
+    h.update(client_challenge)
+    h.update(ZEROS_4)
+    h.update(target_info)
+    h.update(ZEROS_4)
+    h.finalize()
+}
+
+/// MS-NLMP §3.3.2 `LmChallengeResponse` (24 bytes):
+/// `HMAC-MD5(ResponseKeyLM, ServerChallenge || ClientChallenge) || ClientChallenge`.
+pub fn ntlmv2_lm_response(
+    response_key_lm: [u8; 16],
+    server_challenge: [u8; 8],
+    client_challenge: [u8; 8],
+) -> [u8; 24] {
+    let h: HmacMd5 = HmacMd5.new_key16(response_key_lm)
+    h.update(server_challenge)
+    h.update(client_challenge)
+    let mac: [u8; 16] = h.finalize()
+
+    let out: [u8; 24] = [0u8; 24]
+    let _ = std.slice.copy_bytes(mut out[0u64..16u64], mac)
+    let _ = std.slice.copy_bytes(mut out[16u64..24u64], client_challenge)
+    out
+}
+
+/// MS-NLMP §3.3.2 `SessionBaseKey` = `HMAC-MD5(ResponseKeyNT, NTProofStr)`.
+@inline
+pub fn ntlmv2_session_base_key(
+    response_key_nt: [u8; 16],
+    nt_proof_str: [u8; 16],
+) -> [u8; 16] {
+    let h: HmacMd5 = HmacMd5.new_key16(response_key_nt)
+    h.update(nt_proof_str)
+    h.finalize()
+}
+
+/// Bundle of deterministic NTLMv2 cryptographic outputs (`0` heap allocations).
+@derive(Eq, Show)
+pub struct NtlmV2Secrets {
+    /// `NTOWFv2(password, user, domain)` (`ResponseKeyNT` / `ResponseKeyLM`).
+    pub response_key_nt: [u8; 16]
+    /// 16-byte `NTProofStr` (`HMAC-MD5(ResponseKeyNT, ServerChallenge || temp)`).
+    pub nt_proof_str: [u8; 16]
+    /// 24-byte `LMv2Response` (`HMAC-MD5(ResponseKeyLM, ServerChallenge || ClientChallenge) || ClientChallenge`).
+    pub lm_response: [u8; 24]
+    /// 16-byte `SessionBaseKey` (`HMAC-MD5(ResponseKeyNT, NTProofStr)`).
+    pub session_base_key: [u8; 16]
+}
+
+/// Compute all NTLMv2 challenge-response cryptographic outputs deterministically (`0` heap allocs).
+pub fn compute_ntlmv2_secrets(
+    password_utf8: [u8],
+    user_utf8: [u8],
+    domain_utf8: [u8],
+    server_challenge: [u8; 8],
+    target_info: [u8],
+    timestamp: u64,
+    client_challenge: [u8; 8],
+) -> NtlmV2Secrets fails { NtlmError } {
+    let rk: [u8; 16] = ntowfv2(password_utf8, user_utf8, domain_utf8)?
+    let proof: [u8; 16] = ntlmv2_nt_proof_str_parts(
+        rk, server_challenge, timestamp, client_challenge, target_info,
+    )
+    let lm: [u8; 24] = ntlmv2_lm_response(rk, server_challenge, client_challenge)
+    let sbk: [u8; 16] = ntlmv2_session_base_key(rk, proof)
+    NtlmV2Secrets {
+        response_key_nt: rk,
+        nt_proof_str: proof,
+        lm_response: lm,
+        session_base_key: sbk,
+    }
+}
+
+/// MS-NLMP §3.1.5.1.2 Message Integrity Code (MIC):
+/// `HMAC-MD5(ExportedSessionKey, NegotiateMsg || ChallengeMsg || AuthenticateMsg_with_zero_MIC)`.
+///
+/// Streams `authenticate_msg` directly around `mic_offset..mic_offset + 16` substituting 16 zero
+/// octets in-flight without copying or allocating (`0` heap allocations).
+pub fn compute_mic(
+    exported_session_key: [u8; 16],
+    negotiate_msg: [u8],
+    challenge_msg: [u8],
+    authenticate_msg: [u8],
+    mic_offset: u64,
+) -> [u8; 16] fails { NtlmError } {
+    let alen: u64 = authenticate_msg.len()
+    if mic_offset > alen || alen - mic_offset < 16u64 {
+        fail .InvalidMic { offset: mic_offset }
+    }
+    let h: HmacMd5 = HmacMd5.new_key16(exported_session_key)
+    h.update(negotiate_msg)
+    h.update(challenge_msg)
+    if mic_offset > 0u64 {
+        h.update(authenticate_msg[0u64..mic_offset])
+    }
+    h.update_zeros_16()
+    let after: u64 = mic_offset + 16u64
+    if after < alen {
+        h.update(authenticate_msg[after..alen])
+    }
+    h.finalize()
+}
+
+/// Constant-time verification of an MS-NLMP Type 3 MIC at `mic_offset` (`0` heap allocations).
+pub fn verify_mic(
+    exported_session_key: [u8; 16],
+    negotiate_msg: [u8],
+    challenge_msg: [u8],
+    authenticate_msg: [u8],
+    mic_offset: u64,
+) -> bool fails { NtlmError } {
+    let expected: [u8; 16] = compute_mic(
+        exported_session_key,
+        negotiate_msg,
+        challenge_msg,
+        authenticate_msg,
+        mic_offset,
+    )?
+    let wire_mic: [u8; 16] = load_array_16(authenticate_msg, mic_offset)
+    ct_eq_16(expected, wire_mic)
+}

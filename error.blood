@@ -1,0 +1,99 @@
+/// Zero-allocation error taxonomy and checked binary utilities for MS-NLMP
+/// (NTLM v1/v2 Authentication Wire Protocol).
+namespace ntlm_wire
+
+/// Errors returned while parsing, verifying, hashing, encoding, or writing MS-NLMP messages.
+@derive(Copy, Eq, Show)
+pub enum NtlmError {
+    /// Input buffer ended before the required header or payload length.
+    Truncated { needed: u64, available: u64 }
+    /// Leading 8-byte signature did not equal `"NTLMSSP\0"`.
+    InvalidSignature
+    /// MessageType (`u32` LE at offset 8) did not match the expected MS-NLMP type (`1`, `2`, or `3`).
+    InvalidMessageType { found: u32 }
+    /// A security buffer `FieldRef` pointed out of bounds, before the header end, or overflowed.
+    FieldOutOfBounds { offset: u32, length: u16, available: u64 }
+    /// A security buffer `FieldRef` had `len > max_len`.
+    InvalidFieldMaxLen { length: u16, max_length: u16 }
+    /// An `AV_PAIR` entry was truncated, misaligned, or had a non-zero `MsvAvEOL` length.
+    InvalidAvPair { offset: u64, av_id: u16, length: u16 }
+    /// A typed `AV_PAIR` value did not match its MS-NLMP mandated byte length.
+    InvalidAvPairValueLength { av_id: u16, expected: u64, actual: u64 }
+    /// Input bytes were not valid UTF-8.
+    InvalidUtf8 { offset: u64 }
+    /// Input bytes were not valid UTF-16LE (odd byte count or unpaired surrogate).
+    InvalidUtf16 { offset: u64 }
+    /// Neither `NEGOTIATE_UNICODE` nor `NEGOTIATE_OEM` was set when string encoding was required.
+    NeitherUnicodeNorOem
+    /// An NTLMv2 `NtChallengeResponse` blob was malformed (`len < 48` or invalid `RespType`/`HiRespType`).
+    InvalidNtlmV2Response { reason: u8 }
+    /// `MsvAvFlags` indicated a MIC was present, or MIC offset fell outside the message header.
+    InvalidMic { offset: u64 }
+    /// Cryptographic verification failed (`NTProofStr`, `LMv2Response`, or `MIC` mismatch).
+    AuthenticationFailed
+    /// A payload or string exceeded the `u16` maximum security-buffer length (`65535` bytes).
+    FieldTooLarge { length: u64 }
+    /// Caller-provided destination slice was too small for the encoded output.
+    BufferTooSmall { needed: u64, available: u64 }
+    /// Checked `u64` arithmetic overflowed.
+    IntegerOverflow
+}
+
+/// Checked addition of two `u64` values, failing with `NtlmError.IntegerOverflow` on wrap.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { NtlmError } {
+    if a > 0xFFFF_FFFF_FFFF_FFFFu64 - b {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Compare two byte slices for exact equality with zero heap allocations.
+@inline
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Load a fixed 8-byte array from `src[at..at + 8]`.
+@inline(always)
+pub fn load_array_8(src: [u8], at: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    let _ = std.slice.copy_bytes(mut out[0u64..8u64], src[at..at + 8u64])
+    out
+}
+
+/// Load a fixed 16-byte array from `src[at..at + 16]`.
+@inline(always)
+pub fn load_array_16(src: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut out[0u64..16u64], src[at..at + 16u64])
+    out
+}
+
+/// Load a fixed 32-byte array from `src[at..at + 32]`.
+@inline(always)
+pub fn load_array_32(src: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out[0u64..32u64], src[at..at + 32u64])
+    out
+}
+
+/// Convert a `u64` length to `u16`, failing with `NtlmError.FieldTooLarge` if `len > 65535`.
+@inline(always)
+pub fn check_u16_len(len: u64) -> u16 fails { NtlmError } {
+    if len > 65535u64 {
+        fail .FieldTooLarge { length: len }
+    }
+    len.to_u16()
+}

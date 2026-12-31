@@ -1,0 +1,389 @@
+/// Cryptographic test vectors for `ntlm_wire`:
+/// - All 7 RFC 1320 (MD4) test vectors + chunked streaming boundaries
+/// - All 7 RFC 1321 (MD5) test vectors + chunked streaming boundaries
+/// - All 7 RFC 2104 / RFC 2202 (HMAC-MD5) test vectors
+/// - Official Microsoft MS-NLMP §4.2.4 NTLMv2 test vectors
+/// - UTF-8 <-> UTF-16LE transcoding, surrogate pairs, case folding, and error cases
+/// - Constant-time equality & MIC computation/tamper detection.
+namespace ntlm_wire
+
+priv fn assert_hex16(actual: [u8; 16], hex: [u8]) {
+    assert hex.len() == 32u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let hi: u8 = hex_nibble(hex[i * 2u64])
+        let lo: u8 = hex_nibble(hex[i * 2u64 + 1u64])
+        let exp: u8 = (hi << 4u8) | lo
+        assert actual[i] == exp
+        i += 1u64
+    }
+}
+
+priv fn assert_hex24(actual: [u8; 24], hex: [u8]) {
+    assert hex.len() == 48u64
+    let i: u64 = 0u64
+    while i < 24u64 {
+        let hi: u8 = hex_nibble(hex[i * 2u64])
+        let lo: u8 = hex_nibble(hex[i * 2u64 + 1u64])
+        let exp: u8 = (hi << 4u8) | lo
+        assert actual[i] == exp
+        i += 1u64
+    }
+}
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= 0x30u8 && c <= 0x39u8 {
+        return c - 0x30u8
+    }
+    if c >= 0x61u8 && c <= 0x66u8 {
+        return c - 0x61u8 + 10u8
+    }
+    if c >= 0x41u8 && c <= 0x46u8 {
+        return c - 0x41u8 + 10u8
+    }
+    assert false
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1320 (MD4) Test Vectors
+// ---------------------------------------------------------------------------
+
+test "rfc1320_md4_all_7_vectors" {
+    assert_hex16(md4(""), "31d6cfe0d16ae931b73c59d7e0c089c0")
+    assert_hex16(md4("a"), "bde52cb31de33e46245e05fbdbd6fb24")
+    assert_hex16(md4("abc"), "a448017aaf21d8525fc10ae87aa6729d")
+    assert_hex16(md4("message digest"), "d9130a8164549fe818874806e1c7014b")
+    assert_hex16(md4("abcdefghijklmnopqrstuvwxyz"), "d79e1c308aa5bbcdeea8ed63df412da9")
+    assert_hex16(
+        md4("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
+        "043f8582f241db351ce627e153e7f0e4",
+    )
+    assert_hex16(
+        md4("12345678901234567890123456789012345678901234567890123456789012345678901234567890"),
+        "e33b4ddc9c38f2199c3e7b164fcc0536",
+    )
+}
+
+test "md4_streaming_boundaries_55_56_63_64_65_128" {
+    let sizes: [u64; 6] = [55u64, 56u64, 63u64, 64u64, 65u64, 128u64]
+    let si: u64 = 0u64
+    while si < 6u64 {
+        let len: u64 = sizes[si]
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(((i * 13u64 + 7u64) & 0xFFu64).to_u8())
+            i += 1u64
+        }
+        let expected: [u8; 16] = md4(buf.view_of())
+
+        // Feed byte-by-byte
+        let s1: Md4 = Md4.new()
+        let j: u64 = 0u64
+        while j < len {
+            s1.update_byte(buf[j])
+            j += 1u64
+        }
+        assert ct_eq_16(s1.finalize(), expected)
+
+        // Feed uneven chunks (17B + remainder)
+        let s2: Md4 = Md4.new()
+        s2.update(buf.view_of()[0u64..17u64])
+        s2.update(buf.view_of()[17u64..len])
+        assert ct_eq_16(s2.finalize(), expected)
+
+        si += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1321 (MD5) Test Vectors
+// ---------------------------------------------------------------------------
+
+test "rfc1321_md5_all_7_vectors" {
+    assert_hex16(md5(""), "d41d8cd98f00b204e9800998ecf8427e")
+    assert_hex16(md5("a"), "0cc175b9c0f1b6a831c399e269772661")
+    assert_hex16(md5("abc"), "900150983cd24fb0d6963f7d28e17f72")
+    assert_hex16(md5("message digest"), "f96b697d7cb7938d525a2f31aaf161d0")
+    assert_hex16(md5("abcdefghijklmnopqrstuvwxyz"), "c3fcd3d76192e4007dfb496cca67e13b")
+    assert_hex16(
+        md5("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
+        "d174ab98d277d9f5a5611c2c9f419d9f",
+    )
+    assert_hex16(
+        md5("12345678901234567890123456789012345678901234567890123456789012345678901234567890"),
+        "57edf4a22be3c955ac49da2e2107b67a",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// RFC 2104 / RFC 2202 (HMAC-MD5) Test Vectors
+// ---------------------------------------------------------------------------
+
+test "rfc2202_hmac_md5_all_7_vectors" {
+    // Test Case 1: key = 0x0b * 16, data = "Hi There"
+    let k1: [u8; 16] = [0x0Bu8; 16]
+    assert_hex16(hmac_md5(k1, "Hi There"), "9294727a3638bb1c13f48ef8158bfc9d")
+
+    // Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    assert_hex16(
+        hmac_md5("Jefe", "what do ya want for nothing?"),
+        "750c783e6ab0b503eaa86e310a5db738",
+    )
+
+    // Test Case 3: key = 0xaa * 16, data = 0xdd * 50
+    let k3: [u8; 16] = [0xAAu8; 16]
+    let d3: [u8; 50] = [0xDDu8; 50]
+    assert_hex16(hmac_md5(k3, d3), "56be34521d144c88dbb8c733f0e8b3f6")
+
+    // Test Case 4: key = 0x01..0x19 (25B), data = 0xcd * 50
+    let k4: [u8; 25] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8,
+        0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0x10u8, 0x11u8, 0x12u8,
+        0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8, 0x19u8,
+    ]
+    let d4: [u8; 50] = [0xCDu8; 50]
+    assert_hex16(hmac_md5(k4, d4), "697eaf0aca3a3aea3a75164746ffaa79")
+
+    // Test Case 5: key = 0x0c * 16, data = "Test With Truncation"
+    let k5: [u8; 16] = [0x0Cu8; 16]
+    assert_hex16(
+        hmac_md5(k5, "Test With Truncation"),
+        "56461ef2342edc00f9bab995690efd4c",
+    )
+
+    // Test Case 6: key = 0xaa * 80 (> 64B block size)
+    let k6: [u8; 80] = [0xAAu8; 80]
+    assert_hex16(
+        hmac_md5(k6, "Test Using Larger Than Block-Size Key - Hash Key First"),
+        "6b1ab7fe4bd7bf8f0b62e6ce61b9d0cd",
+    )
+
+    // Test Case 7: key = 0xaa * 80, data = 73B
+    assert_hex16(
+        hmac_md5(
+            k6,
+            "Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data",
+        ),
+        "6f630fad67cda0ee1fb1f562db3aa53e",
+    )
+
+    // Verify fast new_key16 path matches general new() on 16B key
+    let hf: HmacMd5 = HmacMd5.new_key16(k1)
+    hf.update("Hi ")
+    hf.update("There")
+    assert_hex16(hf.finalize(), "9294727a3638bb1c13f48ef8158bfc9d")
+}
+
+// ---------------------------------------------------------------------------
+// Microsoft MS-NLMP §4.2.4 Official NTLMv2 Test Vectors
+// ---------------------------------------------------------------------------
+
+test "ms_nlmp_4_2_4_official_ntlmv2_vectors" {
+    // §4.2.4 inputs:
+    // User = "User", UserDom = "Domain", Passwd = "Password", ServerName = "Server"
+    // ServerChallenge = 0123456789abcdef, ClientChallenge = aaaaaaaaaaaaaaaa, Time = 0
+    let nt1: [u8; 16] = ntowfv1("Password")?
+    assert_hex16(nt1, "a4f49c406510bdcab6824ee7c30fd852")
+
+    let nt2: [u8; 16] = ntowfv2("Password", "User", "Domain")?
+    assert_hex16(nt2, "0c868a403bfd7a93a3001ef22ef02e3f")
+    // Case-insensitivity on username ("user" vs "User" vs "USER"), case-sensitivity on domain
+    assert ct_eq_16(ntowfv2("Password", "user", "Domain")?, nt2)
+    assert ct_eq_16(ntowfv2("Password", "USER", "Domain")?, nt2)
+    assert !ct_eq_16(ntowfv2("Password", "User", "DOMAIN")?, nt2)
+
+    let server_chall: [u8; 8] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8]
+    let client_chall: [u8; 8] = [0xAAu8; 8]
+
+    // §4.2.4 TargetInfo: MsvAvNbDomainName("Domain"), MsvAvNbComputerName("Server"), MsvAvEOL
+    let aw: AvPairWriter = AvPairWriter.new()
+    aw.add_nb_domain_name("Domain")?
+    aw.add_nb_computer_name("Server")?
+    let target_info: Vec<u8> = aw.finish()
+    assert target_info.len() == 36u64
+
+    let secrets: NtlmV2Secrets = compute_ntlmv2_secrets(
+        "Password",
+        "User",
+        "Domain",
+        server_chall,
+        target_info.view_of(),
+        0u64,
+        client_chall,
+    )?
+
+    // §4.2.4.2.1 LMv2Response
+    assert_hex24(
+        secrets.lm_response,
+        "86c35097ac9cec102554764a57cccc19aaaaaaaaaaaaaaaa",
+    )
+    // §4.2.4.2.2 NTProofStr
+    assert_hex16(secrets.nt_proof_str, "68cd0ab851e51c96aabc927bebef6a1c")
+    // §4.2.4.2.3 SessionBaseKey
+    assert_hex16(secrets.session_base_key, "8de40ccadbc14a82f15cb0ad0de95ca3")
+
+    // Build full Type 3 message using §4.2.4 parameters and verify parsed NTProofStr + verify_ntlmv2_authenticate
+    let flags: NegotiateFlags = NegotiateFlags.new(
+        FLAG_NEGOTIATE_UNICODE
+            | FLAG_REQUEST_TARGET
+            | FLAG_NEGOTIATE_NTLM
+            | FLAG_NEGOTIATE_EXTENDED_SESSIONSECURITY
+            | FLAG_NEGOTIATE_TARGET_INFO
+            | FLAG_NEGOTIATE_128
+            | FLAG_NEGOTIATE_56,
+    )
+    let auth_bytes: Vec<u8> = build_authenticate_ntlmv2(
+        server_chall,
+        target_info.view_of(),
+        "User",
+        "Domain",
+        "Password",
+        "COMPUTER",
+        flags,
+        client_chall,
+        0u64,
+        .None,
+        false,
+    )?
+
+    let view: AuthenticateView = AuthenticateView.parse(auth_bytes.view_of())?
+    let v2: NtlmV2ResponseView = view.ntlmv2_response()?
+    assert_hex16(v2.nt_proof_str, "68cd0ab851e51c96aabc927bebef6a1c")
+    assert ct_eq_16(
+        ntlmv2_nt_proof_str(nt2, server_chall, v2.client_challenge_blob),
+        secrets.nt_proof_str,
+    )
+
+    let verified: VerifiedNtlmV2 = verify_ntlmv2_authenticate(
+        auth_bytes.view_of(),
+        server_chall,
+        "Password",
+    )?
+    assert ct_eq_16(verified.response_key_nt, secrets.response_key_nt)
+    assert ct_eq_16(verified.nt_proof_str, secrets.nt_proof_str)
+    assert ct_eq_16(verified.session_base_key, secrets.session_base_key)
+    assert verified.timestamp == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 <-> UTF-16LE Transcoding, Surrogate Pairs, Case Folding & Errors
+// ---------------------------------------------------------------------------
+
+test "utf16le_utf8_roundtrip_ascii_bmp_astral_and_upper" {
+    let u16_buf: [u8; 64] = [0u8; 64]
+    let u8_buf: [u8; 64] = [0u8; 64]
+
+    // 1. ASCII
+    let n1: u64 = utf16le_from_utf8_into("Domain", mut u16_buf)?
+    assert n1 == 12u64
+    assert u16_buf[0u64] == 0x44u8 && u16_buf[1u64] == 0x00u8
+    let r1: u64 = utf8_from_utf16le_into(u16_buf[0u64..n1], mut u8_buf)?
+    assert slice_eq(u8_buf[0u64..r1], "Domain")
+
+    // 2. Latin-1 + uppercase ("josé" -> "JOSÉ")
+    let jose: [u8; 5] = [0x6Au8, 0x6Fu8, 0x73u8, 0xC3u8, 0xA9u8] // "josé"
+    let jose_upper: [u8; 5] = [0x4Au8, 0x4Fu8, 0x53u8, 0xC3u8, 0x89u8] // "JOSÉ"
+    let n2: u64 = utf16le_upper_into(jose, mut u16_buf)?
+    assert n2 == 8u64
+    assert u16_buf[6u64] == 0xC9u8 && u16_buf[7u64] == 0x00u8
+    let r2: u64 = utf8_from_utf16le_into(u16_buf[0u64..n2], mut u8_buf)?
+    assert slice_eq(u8_buf[0u64..r2], jose_upper)
+
+    // 3. 3-byte UTF-8 BMP ("€" U+20AC -> 0xAC 0x20) + 4-byte astral ("🚀" U+1F680 -> D83D DE80)
+    let mixed: [u8; 8] = [0x41u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x9Au8, 0x80u8]
+    assert utf16le_byte_len(mixed)? == 8u64 // 'A'(2) + '€'(2) + '🚀'(4)
+    let n3: u64 = utf16le_from_utf8_into(mixed, mut u16_buf)?
+    assert n3 == 8u64
+    assert u16_buf[2u64] == 0xACu8 && u16_buf[3u64] == 0x20u8
+    assert u16_buf[4u64] == 0x3Du8 && u16_buf[5u64] == 0xD8u8
+    assert u16_buf[6u64] == 0x80u8 && u16_buf[7u64] == 0xDEu8
+    let r3: u64 = utf8_from_utf16le_into(u16_buf[0u64..n3], mut u8_buf)?
+    assert r3 == 8u64
+    assert slice_eq(u8_buf[0u64..r3], mixed)
+}
+
+test "utf16le_utf8_rejects_malformed_sequences" {
+    let out: [u8; 16] = [0u8; 16]
+
+    // Odd UTF-16LE byte count
+    let odd: [u8; 3] = [0x41u8, 0x00u8, 0x42u8]
+    let e1: bool = { let _ = utf8_from_utf16le_into(odd, mut out)?; false } catch {
+        NtlmError.InvalidUtf16 { .. } => true,
+        _ => ?,
+    }
+    assert e1
+
+    // Unpaired high surrogate (0xD83D followed by 'A')
+    let bad_hi: [u8; 4] = [0x3Du8, 0xD8u8, 0x41u8, 0x00u8]
+    let e2: bool = { let _ = utf8_from_utf16le_into(bad_hi, mut out)?; false } catch {
+        NtlmError.InvalidUtf16 { .. } => true,
+        _ => ?,
+    }
+    assert e2
+
+    // Lone low surrogate (0xDC00)
+    let bad_lo: [u8; 2] = [0x00u8, 0xDCu8]
+    let e3: bool = { let _ = utf8_from_utf16le_into(bad_lo, mut out)?; false } catch {
+        NtlmError.InvalidUtf16 { .. } => true,
+        _ => ?,
+    }
+    assert e3
+
+    // Overlong UTF-8 (0xC0 0xAF)
+    let overlong: [u8; 2] = [0xC0u8, 0xAFu8]
+    let e4: bool = { let _ = utf16le_from_utf8_into(overlong, mut out)?; false } catch {
+        NtlmError.InvalidUtf8 { .. } => true,
+        _ => ?,
+    }
+    assert e4
+
+    // UTF-8 encoded surrogate (0xED 0xA0 0x80 = U+D800)
+    let utf8_surr: [u8; 3] = [0xEDu8, 0xA0u8, 0x80u8]
+    let e5: bool = { let _ = utf16le_from_utf8_into(utf8_surr, mut out)?; false } catch {
+        NtlmError.InvalidUtf8 { .. } => true,
+        _ => ?,
+    }
+    assert e5
+
+    // BufferTooSmall
+    let tiny: [u8; 2] = [0u8; 2]
+    let e6: bool = { let _ = utf16le_from_utf8_into("AB", mut tiny)?; false } catch {
+        NtlmError.BufferTooSmall { .. } => true,
+        _ => ?,
+    }
+    assert e6
+}
+
+test "ct_eq_and_mic_verification_and_tamper_detection" {
+    let a: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let b: [u8; 16] = a
+    assert ct_eq_16(a, b)
+    assert ct_eq(a, b)
+    b[15u64] = 17u8
+    assert !ct_eq_16(a, b)
+    assert !ct_eq(a, b)
+    assert !ct_eq(a[0u64..15u64], a)
+
+    // MIC check over synthetic messages
+    let neg: [u8; 16] = [0x4Eu8, 0x54u8, 0x4Cu8, 0x4Du8, 0x53u8, 0x53u8, 0x50u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0x05u8, 0x02u8, 0u8, 0u8]
+    let chal: [u8; 16] = [0x4Eu8, 0x54u8, 0x4Cu8, 0x4Du8, 0x53u8, 0x53u8, 0x50u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let auth: [u8; 96] = [0u8; 96]
+    auth[0u64] = 0x4Eu8
+    auth[95u64] = 0x7Fu8
+
+    let mic: [u8; 16] = compute_mic(a, neg, chal, auth, 72u64)?
+    let _ = std.slice.copy_bytes(mut auth[72u64..88u64], mic)
+    assert verify_mic(a, neg, chal, auth, 72u64)?
+
+    // Tamper 1 byte in Authenticate payload
+    auth[95u64] = 0x7Eu8
+    assert !verify_mic(a, neg, chal, auth, 72u64)?
+    auth[95u64] = 0x7Fu8
+    assert verify_mic(a, neg, chal, auth, 72u64)?
+
+    // Tamper 1 byte in MIC itself
+    auth[72u64] = auth[72u64] ^ 1u8
+    assert !verify_mic(a, neg, chal, auth, 72u64)?
+}

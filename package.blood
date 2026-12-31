@@ -1,0 +1,17 @@
+/// Pure Blood zero-allocation binary wire codec, streaming cryptography, and verifier
+/// for the Microsoft MS-NLMP (NTLM v1/v2 Authentication Protocol):
+/// - RFC 1320 MD4, RFC 1321 MD5, and RFC 2104 HMAC-MD5 (stack-streaming, 0 heap allocs)
+/// - Zero-alloc UTF-16LE <-> UTF-8 conversion and case folding
+/// - NTOWFv1, NTOWFv2, NTProofStr, LMv2Response, SessionBaseKey, and MIC
+/// - Zero-alloc Type 1 Negotiate, Type 2 Challenge (+ TargetInfoIter AV_PAIRs),
+///   and Type 3 Authenticate (+ NtlmV2ResponseView + MIC) views
+/// - Deterministic builders (`build_negotiate`, `build_challenge`, `build_authenticate_ntlmv2`),
+///   `AvPairWriter`, and constant-time `verify_ntlmv2_authenticate`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ntlm_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
