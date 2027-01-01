@@ -1,0 +1,25 @@
+# ntlm-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Microsoft MS-NLMP (NTLM v1/v2) auth wire codec: stack-streaming MD4/MD5/HMAC-MD5, UTF-16LE, AV_PAIRs, NTLMv2 Challenge-Response & MIC
+
+- Version: v0.1.0
+- Package name: ntlm_wire
+- Install: `blood pkg add github:Blood-Libs/ntlm-wire@v0.1.0 --name ntlm_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Cryptography & Auth
+- Repository: https://github.com/Blood-Libs/ntlm-wire
+- Docs: https://blood-libs.github.io/ntlm-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.716 ms vs Rust 1.106 ms (1.55x Rust/Blood)
+- WASM32: Blood 0.767 ms (Rust N/A freestanding)
+- Native ELF: Blood 169.8 KiB vs Rust 339.3 KiB (-50%)
+- Peak RSS: Blood 1828 KiB vs Rust 2116 KiB (-14%)
+
+## Modules (4 source files, 4821 LOC, 45 pub fn)
+- `crypto.blood` (1289 LOC, 23 pub fn, 4 pub types)
+- `error.blood` (99 LOC, 6 pub fn, 1 pub types)
+- `message.blood` (1084 LOC, 5 pub fn, 64 pub types)
+- `writer.blood` (819 LOC, 11 pub fn, 5 pub types)
