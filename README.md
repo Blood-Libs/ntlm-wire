@@ -1,8 +1,18 @@
 # `ntlm_wire` — Pure Blood Zero-Alloc MS-NLMP (NTLM v1/v2) Wire Codec & Crypto
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ntlm-wire@v0.1.0 --name ntlm_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/ntlm-wire/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/ntlm-wire/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/ntlm-wire@v0.1.0 --name ntlm_wire`
+> **Docs & Benchmarks:** [blood-libs.github.io/ntlm-wire/](https://blood-libs.github.io/ntlm-wire/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Security & Crypto
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.716 ms | 1.106 ms | **Blood 1.55× faster** |
+| WASM32 `Oz` gz | 8.1 KiB | N/A (bindgen) | Blood only |
+| Native ELF / RSS | 169.8 KiB / 1828 KiB | 339.3 KiB / 2116 KiB | -50% ELF |
+| LLVM Tests | 24/24 passed (0.74s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation binary wire codec, stack-streaming cryptographic suite, deterministic
 message builder, and constant-time verifier for **Microsoft `[MS-NLMP]` (NTLM v1/v2 Authentication
